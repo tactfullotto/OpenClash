@@ -39,6 +39,8 @@ type Config struct {
 	// BypassTTL is how long a host is tunnelled without decryption after a
 	// client rejected the MITM certificate. Zero disables the behaviour.
 	BypassTTL time.Duration
+	// ECH enables Encrypted Client Hello for selected upstream hosts.
+	ECH ECHConfig
 }
 
 type ctxKey struct{}
@@ -59,6 +61,7 @@ type Server struct {
 	scripts   *script.Runner
 	transport *http.Transport
 	dialer    net.Dialer
+	ech       *echState
 
 	front   *http.Server
 	intercS *http.Server
@@ -91,8 +94,22 @@ func New(cfg Config, authority *ca.Authority, engine *rewrite.Engine, scripts *s
 	s := &Server{cfg: cfg, ca: authority, log: log, scripts: scripts, aborts: map[string]*abortCount{}}
 	s.dialer = net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	s.engine.Store(engine)
+	if cfg.ECH.Enabled {
+		st, err := newECHState(cfg.ECH)
+		if err != nil {
+			log.Error("ech disabled: init failed", "err", err)
+		} else {
+			s.ech = st
+			log.Info("ech enabled",
+				"dial_ip", cfg.ECH.DialIP,
+				"dns", cfg.ECH.ConfigDNS,
+				"frag", cfg.ECH.FragSize,
+				"hosts", len(cfg.ECH.Hosts))
+		}
+	}
 	s.transport = &http.Transport{
 		DialContext:           s.dialUpstream,
+		DialTLSContext:        s.dialTLS,
 		ForceAttemptHTTP2:     true,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify},
 		MaxIdleConns:          256,

@@ -139,11 +139,20 @@ EOF
 
 # Replaces the shell so procd supervises the engine itself.
 cmd_run() {
-   local cert_port max_body skip_verify
+   local cert_port max_body skip_verify ech_enable ech_dial_ip ech_dns ech_frag ech_args
    build_override_args
    cert_port=$(uci_get_config "mitm_cert_port" || echo 7900)
    max_body=$(uci_get_config "mitm_max_body_size" || echo 4)
    skip_verify=$(uci_get_config "mitm_skip_cert_verify" || echo 0)
+   ech_enable=$(uci_get_config "mitm_ech_enable" || echo 0)
+   ech_dial_ip=$(uci_get_config "mitm_ech_dial_ip" || echo "")
+   ech_dns=$(uci_get_config "mitm_ech_dns" || echo "cloudflare-ech.com")
+   ech_frag=$(uci_get_config "mitm_ech_frag" || echo 20)
+   ech_args=""
+   if [ "$ech_enable" = "1" ]; then
+      ech_args="--ech=true --ech-dns=${ech_dns} --ech-frag=${ech_frag} --ech-frag-delay=30ms"
+      [ -n "$ech_dial_ip" ] && ech_args="$ech_args --ech-dial-ip=${ech_dial_ip}"
+   fi
    local cert_listen=""
    [ "$cert_port" != "0" ] && cert_listen="$(mitm_lan_ip):${cert_port}"
    mkdir -p "${MITM_DIR}/scripts" "${MITM_DIR}/store"
@@ -152,6 +161,7 @@ cmd_run() {
       TZ=$(uci -q get system.@system[0].timezone 2>/dev/null || cat /etc/TZ 2>/dev/null || true)
       [ -n "$TZ" ] && export TZ
    fi
+   # shellcheck disable=SC2086
    exec "$MITM_BIN" run \
       --listen "127.0.0.1:$(uci_get_config "mitm_port" || echo 7899)" \
       --upstream "127.0.0.1:$(uci_get_config "mitm_out_port" || echo 7898)" \
@@ -163,6 +173,7 @@ cmd_run() {
       --store-dir "${MITM_DIR}/store" \
       --log-file "$MITM_LOG" \
       --log-level "$(uci_get_config "mitm_log_level" || echo info)" \
+      $ech_args \
       "${OVERRIDE_ARGS[@]}"
 }
 

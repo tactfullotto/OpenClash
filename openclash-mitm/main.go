@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -133,6 +134,15 @@ func cmdRun(args []string) error {
 	storeDir := fs.String("store-dir", "/etc/openclash/mitm/store", "directory for $persistentStore")
 	logFile := fs.String("log-file", "", "log file, empty for stderr")
 	logLevel := fs.String("log-level", "info", "debug, info, warn or error")
+	echEnable := fs.Bool("ech", false, "enable Encrypted Client Hello for matching upstream hosts")
+	echDialIP := fs.String("ech-dial-ip", "", "force upstream TCP dial to this IP (e.g. Cloudflare edge) while keeping inner SNI")
+	echDNS := fs.String("ech-dns", "cloudflare-ech.com", "HTTPS RR name used to fetch ECHConfigList")
+	echDoH := fs.String("ech-doh", "https://cloudflare-dns.com/dns-query", "DoH JSON endpoint for ECH config fetch")
+	echConfigB64 := fs.String("ech-config", "", "base64 ECHConfigList (skips DoH fetch when set)")
+	echFrag := fs.Int("ech-frag", 0, "split first TLS write into N-byte chunks (0=off)")
+	echFragDelay := fs.Duration("ech-frag-delay", 30*time.Millisecond, "delay between ECH fragment writes")
+	var echHosts listFlag
+	fs.Var(&echHosts, "ech-hosts", "comma-separated hostname patterns for ECH (default: x.com/twimg/twitter/t.co)")
 	_ = fs.Parse(args)
 
 	log, closeLog, err := newLogger(*logFile, *logLevel)
@@ -170,12 +180,30 @@ func cmdRun(args []string) error {
 			"header-rewrite", len(engine.Header), "body-rewrite", len(engine.Body), "script", len(engine.Scripts))
 		return engine
 	}
+	echCfg := proxy.ECHConfig{
+		Enabled:      *echEnable,
+		DialIP:       *echDialIP,
+		ConfigDNS:    *echDNS,
+		DoHURL:       *echDoH,
+		Hosts:        append([]string(nil), echHosts...),
+		FragSize:     *echFrag,
+		FragDelay:    *echFragDelay,
+		RefreshEvery: time.Hour,
+	}
+	if *echConfigB64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(*echConfigB64)
+		if err != nil {
+			return fmt.Errorf("ech-config: %w", err)
+		}
+		echCfg.ConfigList = raw
+	}
 	srv := proxy.New(proxy.Config{
 		Listen:               *listen,
 		Upstream:             *upstream,
 		SkipServerCertVerify: *skipVerify,
 		MaxBodySize:          *maxBody,
 		BypassTTL:            *bypassTTL,
+		ECH:                  echCfg,
 	}, authority, compile(), runner, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
