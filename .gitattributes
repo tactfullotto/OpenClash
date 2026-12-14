@@ -13,6 +13,7 @@
 # Shell scripts (no extension scripts)
 *.sh text eol=lf
 luci-app-openclash/root/etc/init.d/* text eol=lf
+luci-app-openclash/root/etc/uci-defaults/* text eol=lf
 
 # Ruby files
 *.rb text eol=lf
@@ -30,6 +31,9 @@ luci-app-openclash/root/etc/init.d/* text eol=lf
 # C / C++ sources
 *.c text eol=lf
 *.h text eol=lf
+
+# Go source files
+*.go text eol=lf
 
 # IP set files
 *.ipset text eol=lf
@@ -51,6 +55,8 @@ Makefile text eol=lf
 # Configuration files
 *.conf text eol=lf
 *.config text eol=lf
+*.stoverride text eol=lf
+luci-app-openclash/root/etc/config/* text eol=lf
 
 # gettext/localization
 *.po text eol=lf

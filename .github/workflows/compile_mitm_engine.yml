@@ -3,6 +3,7 @@ name: Compile The MITM Engine
 on:
   push:
     branches:
+      - main
       - master
       - dev
     paths:

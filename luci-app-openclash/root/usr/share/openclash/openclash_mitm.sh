@@ -13,6 +13,7 @@ MITM_CA_CERT="${MITM_DIR}/ca.crt"
 MITM_CA_KEY="${MITM_DIR}/ca.key"
 MITM_CUSTOM="/etc/openclash/custom/openclash_custom_mitm.stoverride"
 MITM_LOG="/tmp/openclash_mitm.log"
+MITM_MANIFEST="/tmp/openclash_mitm.manifest"
 
 mitm_enabled() {
    [ "$(uci_get_config "mitm_enable" || echo 0)" = "1" ]
@@ -24,6 +25,23 @@ mitm_override_file() {
    safe=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)
    hash=$(printf '%s' "$1" | md5sum | cut -c1-8)
    echo "${MITM_OVERRIDE_DIR}/${safe}_${hash}.stoverride"
+}
+
+section_override_file() {
+   local section="$1" name="$2" path
+   config_get path "$section" "path"
+   case "$path" in
+      "${MITM_OVERRIDE_DIR}/"*.stoverride)
+         case "$path" in
+            *..*|"${MITM_OVERRIDE_DIR}/"*/*|*$'\n'*|*$'\r'*) ;;
+            *)
+               printf '%s\n' "$path"
+               return 0
+               ;;
+         esac
+         ;;
+   esac
+   mitm_override_file "$name"
 }
 
 # A custom override that only holds comments must not count as an override.
@@ -46,7 +64,7 @@ update_override() {
    config_get source "$section" "source" "url"
    [ "$enabled" -eq 1 ] || return 0
    [ -n "$name" ] || return 0
-   file=$(mitm_override_file "$name")
+   file=$(section_override_file "$section" "$name")
    # Local file imports are written by LuCI; do not overwrite on update.
    if [ "$source" = "file" ]; then
       [ -s "$file" ] || LOG_WARN "MITM Override【${name}】Local File Missing"
@@ -73,7 +91,7 @@ collect_override() {
    config_get_bool enabled "$section" "enabled" 1
    config_get name "$section" "name"
    [ "$enabled" -eq 1 ] && [ -n "$name" ] || return 0
-   file=$(mitm_override_file "$name")
+   file=$(section_override_file "$section" "$name")
    [ -s "$file" ] && OVERRIDE_ARGS+=(--override "$file")
    return 0
 }
@@ -86,6 +104,34 @@ build_override_args() {
    local hosts
    hosts=$(uci_get_config "mitm_hosts")
    [ -n "$hosts" ] && OVERRIDE_ARGS+=(--hosts "$hosts")
+}
+
+write_manifest() {
+   local tmp="${MITM_MANIFEST}.tmp" hosts h
+   _manifest_override() {
+      local section="$1" enabled name file
+      config_get_bool enabled "$section" "enabled" 1
+      config_get name "$section" "name"
+      [ "$enabled" -eq 1 ] && [ -n "$name" ] || return 0
+      file=$(section_override_file "$section" "$name")
+      [ -s "$file" ] && printf 'override=%s\n' "$file"
+      return 0
+   }
+   {
+      if mitm_custom_in_use; then
+         printf 'override=%s\n' "$MITM_CUSTOM"
+      fi
+      config_load "openclash"
+      config_foreach _manifest_override "mitm_override"
+      hosts=$(uci_get_config "mitm_hosts")
+      if [ -n "$hosts" ]; then
+         printf '%s\n' "$hosts" | tr ', \t' '\n' | while IFS= read -r h; do
+            if [ -n "$h" ]; then
+               printf 'host=%s\n' "$h"
+            fi
+         done
+      fi
+   } > "$tmp" && mv -f "$tmp" "$MITM_MANIFEST"
 }
 
 ensure_ca() {
@@ -139,13 +185,19 @@ EOF
 
 # Replaces the shell so procd supervises the engine itself.
 cmd_run() {
-   local cert_port max_body skip_verify
-   build_override_args
+   local cert_port max_body skip_verify lan_ip cert_listen=""
+   write_manifest
    cert_port=$(uci_get_config "mitm_cert_port" || echo 7900)
    max_body=$(uci_get_config "mitm_max_body_size" || echo 4)
    skip_verify=$(uci_get_config "mitm_skip_cert_verify" || echo 0)
-   local cert_listen=""
-   [ "$cert_port" != "0" ] && cert_listen=":${cert_port}"
+   if [ "$cert_port" != "0" ]; then
+      lan_ip=$(mitm_lan_ip)
+      if [ -n "$lan_ip" ] && [ "$lan_ip" != "0.0.0.0" ]; then
+         cert_listen="${lan_ip}:${cert_port}"
+      else
+         cert_listen=":${cert_port}"
+      fi
+   fi
    mkdir -p "${MITM_DIR}/scripts" "${MITM_DIR}/store"
    # Align engine logs with system clock (OpenWrt often lacks /tmp/localtime for Go).
    if [ -z "$TZ" ]; then
@@ -163,7 +215,7 @@ cmd_run() {
       --store-dir "${MITM_DIR}/store" \
       --log-file "$MITM_LOG" \
       --log-level "$(uci_get_config "mitm_log_level" || echo info)" \
-      "${OVERRIDE_ARGS[@]}"
+      --manifest "$MITM_MANIFEST"
 }
 
 engine_pids() {
@@ -173,6 +225,7 @@ engine_pids() {
 # Send SIGHUP so the running engine hot-reloads overrides without dropping connections.
 reload_engine() {
    local pid
+   write_manifest
    for pid in $(engine_pids); do
       kill -HUP "$pid" 2>/dev/null
    done
@@ -209,9 +262,9 @@ cmd_update() {
 cmd_clean() {
    local keep="" f
    collect_name() {
-      local name
-      config_get name "$1" "name"
-      [ -n "$name" ] && keep="${keep} $(mitm_override_file "$name")"
+      local section="$1" name
+      config_get name "$section" "name"
+      [ -n "$name" ] && keep="${keep} $(section_override_file "$section" "$name")"
       return 0
    }
    config_load "openclash"
@@ -238,10 +291,10 @@ cmd_core_download() {
    url="${url//\{arch\}/$cpu}"
    if [ -z "$url" ]; then
       case "$cdn" in
-         0|*raw.githubusercontent.com*) url="https://raw.githubusercontent.com/vernesong/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
+         0|*raw.githubusercontent.com*) url="https://raw.githubusercontent.com/tactfullotto/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
          https://cdn.jsdelivr.net/|https://fastly.jsdelivr.net/|https://testingcf.jsdelivr.net/)
-            url="${cdn}gh/vernesong/OpenClash@core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
-         *) url="${cdn}https://raw.githubusercontent.com/vernesong/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
+            url="${cdn}gh/tactfullotto/OpenClash@core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
+         *) url="${cdn}https://raw.githubusercontent.com/tactfullotto/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
       esac
    fi
    LOG_TIP "MITM Engine Downloading..."

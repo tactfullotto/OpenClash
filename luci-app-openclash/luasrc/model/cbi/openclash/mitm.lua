@@ -51,7 +51,7 @@ o.value = (status.version and status.version ~= "") and
 	(font_red..bold_on..translate("Not Installed")..bold_off..font_off)
 
 o = s:taboption("settings", Value, "mitm_engine_url", translate("Engine Download URL"))
-o.placeholder = "https://raw.githubusercontent.com/vernesong/OpenClash/core/master/mitm/openclash-mitm-{arch}.tar.gz"
+o.placeholder = "https://raw.githubusercontent.com/tactfullotto/OpenClash/core/master/mitm/openclash-mitm-{arch}.tar.gz"
 o.description = translate("Leave Empty To Use The Official Core Branch, {arch} Is Replaced With The Core Compiled Version Of Plugin Settings")
 
 o = s:taboption("settings", Button, "_mitm_core_download", translate("Download Engine"))
@@ -193,6 +193,13 @@ o.cfgvalue = function(...)
 	return Flag.cfgvalue(...) or "1"
 end
 
+local function mitm_override_target(name)
+	local safe = name:gsub("[^%w%._%-]", "_"):sub(1, 48)
+	if safe == "" then safe = "override" end
+	local hash = SYS.exec("printf '%s' " .. UTIL.shellquote(name) .. " | md5sum | cut -c1-8"):gsub("%s+$", "")
+	return "/etc/openclash/mitm/overrides/" .. safe .. "_" .. hash .. ".stoverride"
+end
+
 o = ov:option(Value, "name", translate("Override Name"))
 o.rmempty = false
 o.placeholder = "iRingo.WeatherKit"
@@ -201,6 +208,18 @@ function o.validate(self, value, section)
 		return nil, translate("Override Name")..": "..translate("Not Null")
 	end
 	return value
+end
+function o.write(self, section, value)
+	if (m.uci:get("openclash", section, "source") or "url") == "file" and (m.uci:get("openclash", section, "path") or "") == "" then
+		local old_name = m.uci:get("openclash", section, "name") or ""
+		if old_name ~= "" then
+			local old_path = mitm_override_target(old_name)
+			if fs.isfile(old_path) then
+				m.uci:set("openclash", section, "path", old_path)
+			end
+		end
+	end
+	return Value.write(self, section, value)
 end
 
 o = ov:option(ListValue, "source", translate("Source"))
