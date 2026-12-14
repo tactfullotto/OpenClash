@@ -125,6 +125,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 		}
 		r.Content = kept
 	}
+	cleanSniffer(root)
 
 	policies := map[string]bool{ProxyName: true}
 	for k := range builtinPolicies {
@@ -150,7 +151,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 			if providerNames[name] {
 				continue
 			}
-			pn, err := convertProvider(node)
+			pn, err := convertProvider(name, node)
 			if err != nil {
 				warn("%s: rule-provider %s skipped: %v", o.DisplayName(), name, err)
 				continue
@@ -188,6 +189,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 		// MITM hostname breaks overrides like WeatherKit that must still dial
 		// the real origin after decryption.
 		injectDNSHosts(root, stash.ForceHTTPEngineHosts(overrides))
+		ensureSniffer(root, opts.BlockQUIC)
 
 		hosts := anyOf(hostExprs)
 		if opts.BlockQUIC {
@@ -388,7 +390,7 @@ func globRegex(glob string) string {
 }
 
 // convertProvider adapts a Stash rule-provider to mihomo.
-func convertProvider(node yaml.Node) (*yaml.Node, error) {
+func convertProvider(name string, node yaml.Node) (*yaml.Node, error) {
 	var m map[string]any
 	if err := node.Decode(&m); err != nil {
 		return nil, err
@@ -406,27 +408,59 @@ func convertProvider(node yaml.Node) (*yaml.Node, error) {
 	if _, ok := m["behavior"]; !ok {
 		m["behavior"] = "classical"
 	}
-	if _, ok := m["format"]; !ok && u != "" {
-		if pu, err := url.Parse(u); err == nil {
-			p := strings.ToLower(pu.Path)
-			switch {
-			case strings.HasSuffix(p, ".yaml"), strings.HasSuffix(p, ".yml"):
-				m["format"] = "yaml"
-			case strings.HasSuffix(p, ".mrs"):
-				m["format"] = "mrs"
-			case strings.HasSuffix(p, ".list"), strings.HasSuffix(p, ".txt"), strings.HasSuffix(p, ".conf"):
-				m["format"] = "text"
+	if _, ok := m["format"]; !ok {
+		format := "text"
+		if u != "" {
+			if pu, err := url.Parse(u); err == nil {
+				p := strings.ToLower(pu.Path)
+				switch {
+				case strings.HasSuffix(p, ".yaml"), strings.HasSuffix(p, ".yml"):
+					format = "yaml"
+				case strings.HasSuffix(p, ".mrs"):
+					format = "mrs"
+				}
 			}
 		}
+		m["format"] = format
 	}
 	if _, ok := m["interval"]; !ok && m["type"] == "http" {
 		m["interval"] = 86400
+	}
+	if _, ok := m["path"]; !ok && m["type"] == "http" {
+		m["path"] = "./rule_provider/" + providerFileName(name, fmt.Sprint(m["format"]))
 	}
 	var out yaml.Node
 	if err := out.Encode(m); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func providerFileName(name, format string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	safe := strings.Trim(b.String(), ".")
+	if safe == "" {
+		safe = "mitm_provider"
+	}
+	ext := ".list"
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "yaml":
+		ext = ".yaml"
+	case "mrs":
+		ext = ".mrs"
+	}
+	lower := strings.ToLower(safe)
+	if strings.HasSuffix(lower, ext) || (ext == ".yaml" && strings.HasSuffix(lower, ".yml")) {
+		return safe
+	}
+	return safe + ext
 }
 
 // mitmDNSHost is a fake-ip inside Clash's default fake-ip-range so hijacked
@@ -457,6 +491,120 @@ func injectDNSHosts(root *yaml.Node, hostList []string) {
 	if len(hosts.Content) == 0 {
 		deleteKey(root, "hosts")
 	}
+}
+
+// cleanSniffer reverts sniffer entries injected or flipped by Patch.
+func cleanSniffer(root *yaml.Node) {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k, v := root.Content[i], root.Content[i+1]
+		if k.Value != "sniffer" {
+			continue
+		}
+		if hasMappingEntryMarker(k, v) {
+			root.Content = append(root.Content[:i], root.Content[i+2:]...)
+			return
+		}
+		if v.Kind != yaml.MappingNode {
+			return
+		}
+		kept := v.Content[:0]
+		for j := 0; j+1 < len(v.Content); j += 2 {
+			ck, cv := v.Content[j], v.Content[j+1]
+			if ck.Value == "sniff" {
+				if hasMarker(ck) {
+					continue
+				}
+				if cv.Kind == yaml.MappingNode {
+					pKept := cv.Content[:0]
+					for p := 0; p+1 < len(cv.Content); p += 2 {
+						if hasMappingEntryMarker(cv.Content[p], cv.Content[p+1]) {
+							continue
+						}
+						pKept = append(pKept, cv.Content[p], cv.Content[p+1])
+					}
+					cv.Content = pKept
+				}
+				kept = append(kept, ck, cv)
+				continue
+			}
+			if hasMarker(ck) {
+				continue
+			}
+			if hasMarker(cv) && (ck.Value == "enable" || ck.Value == "parse-pure-ip" || ck.Value == "force-dns-mapping") {
+				cv.Kind = yaml.ScalarNode
+				cv.Tag = "!!bool"
+				cv.Value = "false"
+				cv.LineComment = ""
+			}
+			kept = append(kept, ck, cv)
+		}
+		v.Content = kept
+		return
+	}
+}
+
+// ensureSniffer makes sure mihomo sniffs TLS/HTTP (and QUIC when blocking
+// QUIC) on pure-IP connections so apps using HTTPDNS still match MITM domain
+// and QUIC-rejection rules.
+func ensureSniffer(root *yaml.Node, blockQUIC bool) {
+	sniffer := get(root, "sniffer")
+	if sniffer == nil || sniffer.Kind != yaml.MappingNode {
+		if sniffer != nil {
+			deleteKey(root, "sniffer")
+		}
+		k := scalar("sniffer")
+		k.LineComment = markerComment
+		sniffer = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content, k, sniffer)
+	}
+	setSnifferBool(sniffer, "enable")
+	setSnifferBool(sniffer, "parse-pure-ip")
+	setSnifferBool(sniffer, "force-dns-mapping")
+
+	sniff := get(sniffer, "sniff")
+	if sniff == nil || sniff.Kind != yaml.MappingNode {
+		if sniff != nil {
+			deleteKey(sniffer, "sniff")
+		}
+		sk := scalar("sniff")
+		sk.LineComment = markerComment
+		sniff = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		sniffer.Content = append(sniffer.Content, sk, sniff)
+	}
+	if get(sniff, "TLS") == nil {
+		k := scalar("TLS")
+		k.LineComment = markerComment
+		sniff.Content = append(sniff.Content, k, mapping("ports", []int{443, 8443}))
+	}
+	if get(sniff, "HTTP") == nil {
+		k := scalar("HTTP")
+		k.LineComment = markerComment
+		sniff.Content = append(sniff.Content, k, mapping("ports", []any{80, "8080-8880"}, "override-destination", true))
+	}
+	if blockQUIC && get(sniff, "QUIC") == nil {
+		k := scalar("QUIC")
+		k.LineComment = markerComment
+		sniff.Content = append(sniff.Content, k, mapping("ports", []int{443}))
+	}
+}
+
+func setSnifferBool(sniffer *yaml.Node, key string) {
+	if v := get(sniffer, key); v != nil {
+		if !strings.EqualFold(strings.TrimSpace(v.Value), "true") {
+			v.Kind = yaml.ScalarNode
+			v.Tag = "!!bool"
+			v.Value = "true"
+			v.LineComment = markerComment
+		}
+		return
+	}
+	k := scalar(key)
+	k.LineComment = markerComment
+	v := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}
+	sniffer.Content = append(sniffer.Content, k, v)
 }
 
 func hasMarker(n *yaml.Node) bool {

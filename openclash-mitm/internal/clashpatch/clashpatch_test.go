@@ -31,6 +31,7 @@ type patched struct {
 	Listeners     []map[string]any          `yaml:"listeners"`
 	RuleProviders map[string]map[string]any `yaml:"rule-providers"`
 	Hosts         map[string]any            `yaml:"hosts"`
+	Sniffer       map[string]any            `yaml:"sniffer"`
 	Rules         []string                  `yaml:"rules"`
 }
 
@@ -154,11 +155,44 @@ rule-providers:
 		t.Errorf("excluded host leaked into route: %s", route)
 	}
 	sp := p.RuleProviders["stash-set"]
-	if sp["type"] != "http" || sp["format"] != "text" || sp["behavior"] != "domain" || sp["interval"] != 86400 {
+	if sp["type"] != "http" || sp["format"] != "text" || sp["behavior"] != "domain" || sp["interval"] != 86400 || sp["path"] != "./rule_provider/stash-set.list" {
 		t.Errorf("converted provider = %v", sp)
 	}
 	if p.RuleProviders["existing"]["url"] != "https://example.com/existing.yaml" {
 		t.Error("existing provider must not be replaced")
+	}
+}
+
+func TestConvertProviderExtensionlessDefaultsToTextAndPath(t *testing.T) {
+	o, err := stash.Parse("rp", []byte(`
+name: rp
+rules:
+  - RULE-SET,noext,REJECT
+  - RULE-SET,ymlext,REJECT
+  - RULE-SET,mrsext,REJECT
+rule-providers:
+  noext:
+    behavior: classical
+    url: https://example.com/api/rules/adblock
+  ymlext:
+    behavior: domain
+    url: https://example.com/rules.yaml
+  mrsext:
+    behavior: domain
+    url: https://example.com/rules.mrs
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, _ := run(t, baseConfig, []*stash.Override{o}, Options{EnginePort: 7899, OutPort: 7898})
+	if got := p.RuleProviders["noext"]; got["format"] != "text" || got["path"] != "./rule_provider/noext.list" {
+		t.Errorf("noext provider = %v", got)
+	}
+	if got := p.RuleProviders["ymlext"]; got["format"] != "yaml" || got["path"] != "./rule_provider/ymlext.yaml" {
+		t.Errorf("ymlext provider = %v", got)
+	}
+	if got := p.RuleProviders["mrsext"]; got["format"] != "mrs" || got["path"] != "./rule_provider/mrsext.mrs" {
+		t.Errorf("mrsext provider = %v", got)
 	}
 }
 
@@ -264,5 +298,70 @@ func TestParseTopRuleRoundTrip(t *testing.T) {
 func TestInvalidSource(t *testing.T) {
 	if _, _, err := Patch([]byte("rules: []\n"), nil, Options{SourceCIDRs: []string{"not-an-ip"}}); err == nil {
 		t.Error("expected error for invalid source")
+	}
+}
+
+func TestPatchEnablesSnifferAndQUICAndRestoresOnDisable(t *testing.T) {
+	o, err := stash.Parse("bili", []byte(`
+http:
+  mitm:
+    - grpc.biliapi.net
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{EnginePort: 7899, OutPort: 7898, BlockQUIC: true}
+
+	// Case 1: OpenClash default config with sniffer.enable=false and only HTTP+TLS (no QUIC).
+	existingSnifferCfg := `mixed-port: 7893
+sniffer:
+  enable: false
+  force-dns-mapping: true
+  parse-pure-ip: false
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+rules:
+  - MATCH,DIRECT
+`
+	p1, _, out1 := run(t, existingSnifferCfg, []*stash.Override{o}, opts)
+	if p1.Sniffer["enable"] != true || p1.Sniffer["parse-pure-ip"] != true || p1.Sniffer["force-dns-mapping"] != true {
+		t.Fatalf("sniffer not enabled: %+v\n%s", p1.Sniffer, out1)
+	}
+	sniffMap, ok := p1.Sniffer["sniff"].(map[string]any)
+	if !ok || sniffMap["QUIC"] == nil || sniffMap["TLS"] == nil || sniffMap["HTTP"] == nil {
+		t.Fatalf("sniffer.sniff missing QUIC/TLS/HTTP: %+v\n%s", p1.Sniffer["sniff"], out1)
+	}
+	// Re-patching with the same override must be idempotent.
+	_, _, out1b := run(t, string(out1), []*stash.Override{o}, opts)
+	if string(out1) != string(out1b) {
+		t.Fatalf("sniffer patch not idempotent:\n---1---\n%s\n---2---\n%s", out1, out1b)
+	}
+	// Re-patching with no overrides restores enable=false, parse-pure-ip=false, and removes QUIC while keeping HTTP+TLS.
+	pRestored, _, outRestored := run(t, string(out1), nil, opts)
+	if pRestored.Sniffer["enable"] != false || pRestored.Sniffer["parse-pure-ip"] != false || pRestored.Sniffer["force-dns-mapping"] != true {
+		t.Fatalf("sniffer not restored cleanly: %+v\n%s", pRestored.Sniffer, outRestored)
+	}
+	restoredSniff, ok := pRestored.Sniffer["sniff"].(map[string]any)
+	if !ok || restoredSniff["QUIC"] != nil || restoredSniff["TLS"] == nil || restoredSniff["HTTP"] == nil {
+		t.Fatalf("sniffer.sniff not restored cleanly: %+v\n%s", pRestored.Sniffer["sniff"], outRestored)
+	}
+
+	// Case 2: Config with no sniffer block at all -> created on patch, removed on disable.
+	noSnifferCfg := "rules:\n  - MATCH,DIRECT\n"
+	p2, _, out2 := run(t, noSnifferCfg, []*stash.Override{o}, opts)
+	if p2.Sniffer["enable"] != true || p2.Sniffer["parse-pure-ip"] != true {
+		t.Fatalf("created sniffer invalid: %+v\n%s", p2.Sniffer, out2)
+	}
+	sniffMap2, ok := p2.Sniffer["sniff"].(map[string]any)
+	if !ok || sniffMap2["QUIC"] == nil || sniffMap2["TLS"] == nil || sniffMap2["HTTP"] == nil {
+		t.Fatalf("created sniffer.sniff invalid: %+v\n%s", p2.Sniffer["sniff"], out2)
+	}
+	pRemoved, _, outRemoved := run(t, string(out2), nil, opts)
+	if pRemoved.Sniffer != nil || strings.Contains(string(outRemoved), "sniffer:") {
+		t.Fatalf("sniffer block not removed on disable:\n%s", outRemoved)
 	}
 }

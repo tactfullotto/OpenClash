@@ -142,3 +142,83 @@ script-providers:
 		t.Fatalf("expected 'script loader not configured' warning, got %v", warns)
 	}
 }
+
+func TestNativeArgumentsAndMock(t *testing.T) {
+	o, err := Parse("native-args", []byte(`
+name: BiliTest
+arguments-version: 1
+arguments:
+  Storage:
+    type: select
+    default: Argument
+  Splash:
+    type: switch
+    default: true
+  Feed_Vertical:
+    type: switch
+    default: false
+  BlockUid:
+    type: input
+    default: 0
+http:
+  mitm:
+    - "grpc.biliapi.net"
+    - "api.vc.bilibili.com"
+  mock:
+    - match: '^https?://grpc\.biliapi\.net/bilibili\.app\.interface\.v1\.Search/DefaultWords$'
+      base64: AAAAAAA=
+      status-code: 200
+      headers:
+        Content-Type: application/grpc
+        grpc-status: '0'
+    - match: '^https?://api\.vc\.bilibili\.com/search_svr/v\d/Search/recommend_words'
+      status-code: 200
+      headers:
+        Content-Type: 'application/json; charset=utf-8'
+      text: '{}'
+  script:
+    - match: '^https://app\.bilibili\.com/x/v2/splash/list'
+      name: bili-resp
+      type: response
+      require-body: true
+      argument: 'Storage=${args.Storage}&Splash=${args.Splash}&Feed.Vertical=${args.Feed_Vertical}&Uid=${args.BlockUid}&Keep=${args.Unknown}'
+    - match: '^https://app\.bilibili\.com/x/map'
+      name: bili-resp
+      type: response
+      argument:
+        enabled: '${args.Splash}'
+        mode: '${args.Storage}'
+script-providers:
+  bili-resp:
+    payload: "$done({});"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, warns := Compile([]*Override{o}, nil, nil)
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings: %v", warns)
+	}
+	if len(e.Mocks) != 2 {
+		t.Fatalf("mocks = %d, want 2", len(e.Mocks))
+	}
+	m0 := e.MatchMock("https://grpc.biliapi.net/bilibili.app.interface.v1.Search/DefaultWords")
+	if m0 == nil || len(m0.Body) != 5 || m0.Headers.Get("Grpc-Status") != "0" {
+		t.Fatalf("grpc mock = %+v", m0)
+	}
+	m1 := e.MatchMock("https://api.vc.bilibili.com/search_svr/v0/Search/recommend_words")
+	if m1 == nil || string(m1.Body) != "{}" {
+		t.Fatalf("json mock = %+v", m1)
+	}
+	if len(e.Scripts) != 2 {
+		t.Fatalf("scripts = %d, want 2", len(e.Scripts))
+	}
+	wantStr := "Storage=Argument&Splash=true&Feed.Vertical=false&Uid=0&Keep=${args.Unknown}"
+	if got, _ := e.Scripts[0].Argument.(string); got != wantStr {
+		t.Errorf("expanded argument string = %q, want %q", got, wantStr)
+	}
+	gotMap, ok := e.Scripts[1].Argument.(map[string]any)
+	if !ok || gotMap["enabled"] != true || gotMap["mode"] != "Argument" {
+		t.Errorf("expanded argument map = %#v", e.Scripts[1].Argument)
+	}
+}

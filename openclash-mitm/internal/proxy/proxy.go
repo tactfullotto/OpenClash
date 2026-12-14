@@ -53,14 +53,15 @@ func (ci *connInfo) authority() string { return net.JoinHostPort(ci.host, strcon
 
 // Server is the MITM proxy.
 type Server struct {
-	cfg       Config
-	ca        *ca.Authority
-	log       *slog.Logger
-	errLog    *stdlog.Logger
-	engine    atomic.Pointer[rewrite.Engine]
-	scripts   *script.Runner
-	transport *http.Transport
-	dialer    net.Dialer
+	cfg         Config
+	ca          *ca.Authority
+	log         *slog.Logger
+	errLog      *stdlog.Logger
+	engine      atomic.Pointer[rewrite.Engine]
+	scripts     *script.Runner
+	transport   *http.Transport
+	h1Transport *http.Transport
+	dialer      net.Dialer
 
 	front   *http.Server
 	intercS *http.Server
@@ -109,6 +110,17 @@ func New(cfg Config, authority *ca.Authority, engine *rewrite.Engine, scripts *s
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify},
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	s.h1Transport = &http.Transport{
+		DialContext:           s.dialUpstream,
+		ForceAttemptHTTP2:     false,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify, NextProtos: []string{"http/1.1"}},
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -214,6 +226,16 @@ func (s *Server) handleTunnel(c *bufConn, info *connInfo) {
 		return
 	}
 	if first[0] == 0x16 {
+		if !s.shouldDecrypt(info) && net.ParseIP(info.host) != nil {
+			var sni string
+			sni, c.r = peekClientHelloSNI(c.r)
+			if sni != "" {
+				sniInfo := &connInfo{host: sni, port: info.port}
+				if s.shouldDecrypt(sniInfo) {
+					info = sniInfo
+				}
+			}
+		}
 		if !s.shouldDecrypt(info) {
 			s.passthrough(c, info, "")
 			return
@@ -371,6 +393,12 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if mock := eng.MatchMock(origURL); mock != nil {
+		s.log.Info("mock", "status", mock.StatusCode, "url", origURL, "source", mock.Source)
+		writeSyntheticResponse(w, r, mock.StatusCode, mock.Headers, mock.Body)
+		return
+	}
+
 	if deferredReject != nil {
 		s.log.Info("url-rewrite", "action", deferredReject.Action, "url", origURL, "source", deferredReject.Source)
 		writeReject(w, deferredReject.Action)
@@ -406,6 +434,12 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 	runRespScripts := s.scripts != nil && eng.HasScripts(rewrite.PhaseResponse, origURL)
 	needRespBody := rewriteRespBody || runRespScripts
 
+	isUpgrade := isUpgradeRequest(r)
+	transport := s.transport
+	if isUpgrade {
+		transport = s.h1Transport
+	}
+
 	outHost := targetURL.Host
 	if h := strings.TrimSpace(r.Header.Get("Host")); h != "" && h != origHost && (targetURL.Host == origHost || targetURL.Host == origURLHost) {
 		outHost = h
@@ -416,16 +450,20 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 			pr.Out.URL = targetURL
 			pr.Out.Host = outHost
 			pr.Out.Header.Del("Host")
-			if needRespBody {
+			if needRespBody && !isUpgrade {
 				// Let the transport negotiate gzip and decode it transparently.
 				pr.Out.Header.Del("Accept-Encoding")
 			}
 		},
-		Transport:     s.transport,
+		Transport:     transport,
 		FlushInterval: 50 * time.Millisecond,
 		ModifyResponse: func(resp *http.Response) error {
 			if applied := eng.ApplyHeaders(rewrite.PhaseResponse, origURL, resp.Header); len(applied) > 0 {
 				s.log.Info("header-rewrite", "phase", "response", "url", origURL, "rules", len(applied))
+			}
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				s.log.Info("response", "status", resp.StatusCode, "url", origURL, "upgrade", true)
+				return nil
 			}
 			if rewriteRespBody {
 				s.rewriteResponseBody(resp, eng, origURL)
@@ -549,7 +587,7 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 		case script.ResultMutate:
 			s.log.Info("script", "phase", "request", "name", rule.Name, "action", "mutate")
 			if res.Response != nil {
-				writeScriptResponse(w, res.Response)
+				writeScriptResponse(w, r, res.Response)
 				return scriptRespond
 			}
 			if res.URL != "" {
@@ -591,8 +629,8 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 			}
 			return body, true
 		}
-		if resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusNoContent ||
-			resp.StatusCode == http.StatusNotModified || req.Method == http.MethodHead {
+		if resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusSwitchingProtocols ||
+			resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified || req.Method == http.MethodHead {
 			body = nil
 			bodyLoaded = true
 			return body, true
@@ -627,10 +665,7 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 		}
 		body = decoded
 		bodyLoaded = true
-		resp.Body = io.NopCloser(bytes.NewReader(body))
-		resp.ContentLength = int64(len(body))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-		resp.Header.Del("Transfer-Encoding")
+		finalizeBufferedResponse(resp, body)
 		return body, true
 	}
 
@@ -672,34 +707,60 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 			if res.BodySet {
 				body = res.Body
 				bodyLoaded = true
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
-				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 				resp.Header.Del("Content-Encoding")
-				resp.Header.Del("Transfer-Encoding")
+				finalizeBufferedResponse(resp, body)
+			} else if bodyLoaded && res.Headers != nil {
+				finalizeBufferedResponse(resp, body)
 			}
 		}
 	}
 	return false
 }
 
-func writeScriptResponse(w http.ResponseWriter, dr *script.DoneResponse) {
+func writeScriptResponse(w http.ResponseWriter, r *http.Request, dr *script.DoneResponse) {
 	if dr == nil {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	status := dr.Status
+	writeSyntheticResponse(w, r, dr.Status, dr.Headers, dr.Body)
+}
+
+func writeSyntheticResponse(w http.ResponseWriter, r *http.Request, status int, headers http.Header, body []byte) {
 	if status == 0 {
 		status = http.StatusOK
 	}
-	for k, vs := range dr.Headers {
+	var grpcStatus, grpcMessage string
+	isH2GRPCWithBody := r != nil && r.ProtoMajor == 2 && len(body) > 0 &&
+		strings.HasPrefix(strings.ToLower(headers.Get("Content-Type")), "application/grpc")
+	if isH2GRPCWithBody {
+		grpcStatus = headers.Get("Grpc-Status")
+		grpcMessage = headers.Get("Grpc-Message")
+	}
+	for k, vs := range headers {
+		ck := http.CanonicalHeaderKey(k)
+		if isH2GRPCWithBody && grpcStatus != "" && (ck == "Grpc-Status" || ck == "Grpc-Message" || ck == "Content-Length") {
+			continue
+		}
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(dr.Body)))
+	if isH2GRPCWithBody && grpcStatus != "" {
+		w.Header().Add("Trailer", "Grpc-Status")
+		if grpcMessage != "" {
+			w.Header().Add("Trailer", "Grpc-Message")
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		w.Header().Set("Grpc-Status", grpcStatus)
+		if grpcMessage != "" {
+			w.Header().Set("Grpc-Message", grpcMessage)
+		}
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_, _ = w.Write(dr.Body)
+	_, _ = w.Write(body)
 }
 
 func (s *Server) rewriteRequestBody(r *http.Request, eng *rewrite.Engine, url string) {
@@ -745,8 +806,8 @@ func (s *Server) rewriteRequestBody(r *http.Request, eng *rewrite.Engine, url st
 }
 
 func (s *Server) rewriteResponseBody(resp *http.Response, eng *rewrite.Engine, url string) {
-	if resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusNoContent ||
-		resp.StatusCode == http.StatusNotModified || resp.Request.Method == http.MethodHead {
+	if resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusSwitchingProtocols ||
+		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified || resp.Request.Method == http.MethodHead {
 		return
 	}
 	body, ok, err := readLimited(resp.Body, s.cfg.MaxBodySize)
@@ -782,10 +843,54 @@ func (s *Server) rewriteResponseBody(resp *http.Response, eng *rewrite.Engine, u
 			resp.Header.Del("Content-Encoding")
 		}
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(out))
-	resp.ContentLength = int64(len(out))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	finalizeBufferedResponse(resp, out)
+}
+
+func finalizeBufferedResponse(resp *http.Response, body []byte) {
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.Header.Del("Transfer-Encoding")
+	isGRPC := strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "application/grpc")
+	if isGRPC {
+		if len(body) == 0 || (len(body) >= 5 && body[0] == 0) {
+			if ge := strings.ToLower(strings.TrimSpace(resp.Header.Get("Grpc-Encoding"))); ge != "" && ge != "identity" {
+				resp.Header.Del("Grpc-Encoding")
+			}
+		}
+		if len(body) > 0 {
+			if gs := resp.Header.Get("Grpc-Status"); gs != "" {
+				if resp.Trailer == nil {
+					resp.Trailer = make(http.Header)
+				}
+				if resp.Trailer.Get("Grpc-Status") == "" {
+					resp.Trailer.Set("Grpc-Status", gs)
+				}
+				resp.Header.Del("Grpc-Status")
+			}
+			if gm := resp.Header.Get("Grpc-Message"); gm != "" {
+				if resp.Trailer == nil {
+					resp.Trailer = make(http.Header)
+				}
+				if resp.Trailer.Get("Grpc-Message") == "" {
+					resp.Trailer.Set("Grpc-Message", gm)
+				}
+				resp.Header.Del("Grpc-Message")
+			}
+		} else if len(resp.Trailer) > 0 {
+			if resp.Trailer.Get("Grpc-Status") != "" {
+				resp.Header.Del("Grpc-Status")
+			}
+			if resp.Trailer.Get("Grpc-Message") != "" {
+				resp.Header.Del("Grpc-Message")
+			}
+		}
+	}
+	if len(resp.Trailer) > 0 || isGRPC {
+		resp.ContentLength = -1
+		resp.Header.Del("Content-Length")
+		return
+	}
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 }
 
 // dialUpstream opens a TCP connection to addr through the upstream HTTP proxy.

@@ -3678,9 +3678,6 @@ start_service()
             fi
          fi
 
-         #HTTP(S) rewrite (MITM)
-         /usr/share/openclash/openclash_mitm.sh patch "$TMP_CONFIG_FILE"
-
          #provider path
          ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
             begin
@@ -3711,6 +3708,9 @@ start_service()
                YAML.LOG_ERROR('Edit Provider Path Failed,【%s】' % [e.message])
             end
          " >> $LOG_FILE 2>&1
+
+         #HTTP(S) rewrite (MITM) — run after Ruby YAML.dump so # openclash-mitm markers survive
+         /usr/share/openclash/openclash_mitm.sh patch "$TMP_CONFIG_FILE"
       else
          LOG_OUT "Step 3: Quick Start Mode, Skip Modify The Config File..."
       fi

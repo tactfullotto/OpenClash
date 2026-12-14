@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.48.101-mitm-20261214)"
+        description: "Release tag (e.g. v0.48.102-mitm-20261214)"
         required: true
 
 permissions:
@@ -269,11 +269,10 @@ jobs:
           - Date: ${BUILD_DATE}
 
           ## Highlights
-          - **Security**: Confine \`script-providers\` paths under \`/etc/openclash/mitm/scripts\` and enable \`no_new_privs\` on the \`procd\` sidecar instance.
-          - **Reliability & Memory Safety**: Bound gzip/zlib/flate decompression against zip-bombs, resync capped log size after external truncation, and add CA leaf-certificate singleflight deduplication.
-          - **Routing & Hot-Reload**: Scope \`OpenClash-MITM\` routing rule to \`NETWORK,TCP\` (preventing UDP/HTTP3 blackholing), make \`clash-patch\` fully idempotent across re-patches, and support dynamic \`--manifest\` \`SIGHUP\` hot-reload + non-blocking cold-boot script retries.
-          - **Stash JS Compatibility**: Implement full \`console.{log,info,warn,error,debug}\`, ES6 \`Proxy\` case-insensitive headers (supporting \`delete\`), \`\$request.headers.Host\` forwarding, multi-script \`ensureBody\` isolation, and per-run \`\$httpClient\` context cancellation.
-          - **LuCI & CI**: Preserve local uploaded \`.stoverride\` files across renames, bind certificate download server to LAN IP, improve dark-mode placeholder styling, and publish all 20 MITM architectures to \`core/<branch>/mitm/\` for one-click LuCI download.
+          - **Stash \`.stoverride\` Compatibility**: Support native \`arguments:\` / \`\${args.*}\` default expansion, \`http.mock:\` local synthetic JSON & HTTP/2 gRPC responses, and full \`URLSearchParams\` iterator API (\`keys\`, \`values\`, \`entries\`, \`forEach\`, \`sort\`, \`size\`, \`Symbol.iterator\`).
+          - **\`mihomo\` & HTTPDNS / gRPC Compatibility**: Auto-enable reversible \`sniffer\` (\`TLS\`/\`HTTP\`/\`QUIC\` with \`parse-pure-ip\` & \`force-dns-mapping\`) so HTTPDNS pure-IP traffic matches QUIC-reject and MITM rules; support TLS \`ClientHello\` SNI peeking on raw-IP \`CONNECT\`, \`wss://\` WebSocket \`101\` upgrades over HTTP/2-capable hosts, extensionless Stash \`rule-providers\` (\`format: text\` + auto \`path\`), post-Ruby \`YAML.dump\` config patching in \`/etc/init.d/openclash\`, and HTTP/2 gRPC buffered-response \`Trailer\` / \`Grpc-Encoding\` / \`Grpc-Status\` / \`Content-Length\` normalization.
+          - **Security & Reliability**: Confine \`script-providers\` paths under \`/etc/openclash/mitm/scripts\`, enable \`no_new_privs\` on \`procd\`, bound gzip/zlib/flate decompression, singleflight leaf-certificate generation, and \`SIGHUP\` \`--manifest\` hot-reload.
+          - **LuCI & CI**: Preserve local uploaded \`.stoverride\` files across renames, bind certificate download server to LAN IP, and publish all 20 MITM architectures to \`core/<branch>/mitm/\` for one-click LuCI download.
 
           ## Assets
           - \`luci-app-openclash-${PKG_VER}.apk\` — OpenWrt \`apk\` LuCI package

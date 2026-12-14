@@ -2,9 +2,13 @@
 package stash
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -12,6 +16,25 @@ import (
 	"github.com/vernesong/OpenClash/openclash-mitm/internal/rewrite"
 	"github.com/vernesong/OpenClash/openclash-mitm/internal/script"
 )
+
+// ArgumentSpec is an entry in the top-level arguments section of a Stash override.
+type ArgumentSpec struct {
+	Type        string `yaml:"type"`
+	Title       string `yaml:"title"`
+	Description string `yaml:"description"`
+	Default     any    `yaml:"default"`
+}
+
+// Mock is an http.mock entry that returns a synthetic response locally.
+type Mock struct {
+	Match      string            `yaml:"match"`
+	StatusCode int               `yaml:"status-code"`
+	Status     int               `yaml:"status"`
+	Headers    map[string]string `yaml:"headers"`
+	Text       *string           `yaml:"text"`
+	Body       string            `yaml:"body"`
+	Base64     string            `yaml:"base64"`
+}
 
 // Script is a http.script entry.
 type Script struct {
@@ -35,18 +58,21 @@ type HTTP struct {
 	URLRewrite      []string `yaml:"url-rewrite"`
 	HeaderRewrite   []string `yaml:"header-rewrite"`
 	BodyRewrite     []string `yaml:"body-rewrite"`
+	Mock            []Mock   `yaml:"mock"`
 	Script          []Script `yaml:"script"`
 }
 
 // Override is a parsed .stoverride file.
 type Override struct {
-	Path            string                    `yaml:"-"`
-	Name            string                    `yaml:"name"`
-	Desc            string                    `yaml:"desc"`
-	HTTP            HTTP                      `yaml:"http"`
-	Rules           []string                  `yaml:"rules"`
-	RuleProviders   map[string]yaml.Node      `yaml:"rule-providers"`
-	ScriptProviders map[string]ScriptProvider `yaml:"script-providers"`
+	Path             string                    `yaml:"-"`
+	Name             string                    `yaml:"name"`
+	Desc             string                    `yaml:"desc"`
+	HTTP             HTTP                      `yaml:"http"`
+	Rules            []string                  `yaml:"rules"`
+	RuleProviders    map[string]yaml.Node      `yaml:"rule-providers"`
+	ScriptProviders  map[string]ScriptProvider `yaml:"script-providers"`
+	ArgumentsVersion int                       `yaml:"arguments-version"`
+	Arguments        map[string]ArgumentSpec   `yaml:"arguments"`
 }
 
 // DisplayName returns the override name, falling back to the file name.
@@ -165,13 +191,39 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 			}
 			e.Body = append(e.Body, r)
 		}
+		for _, m := range o.HTTP.Mock {
+			status := m.StatusCode
+			if status == 0 {
+				status = m.Status
+			}
+			var body []byte
+			if m.Base64 != "" {
+				dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Base64))
+				if err != nil {
+					warns = append(warns, Warning{Source: src, Msg: fmt.Sprintf("mock %q skipped: invalid base64: %v", m.Match, err)})
+					continue
+				}
+				body = dec
+			} else if m.Text != nil {
+				body = []byte(*m.Text)
+			} else if m.Body != "" {
+				body = []byte(m.Body)
+			}
+			r, err := rewrite.NewMockRule(src, m.Match, status, m.Headers, body)
+			if err != nil {
+				warns = append(warns, Warning{Source: src, Msg: "mock skipped: " + err.Error()})
+				continue
+			}
+			e.Mocks = append(e.Mocks, r)
+		}
 		for _, sc := range o.HTTP.Script {
 			code, err := resolveScript(loader, o, sc.Name)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: fmt.Sprintf("script %q skipped: %v", sc.Name, err)})
 				continue
 			}
-			rule, err := rewrite.NewScriptRule(sc.Match, sc.Name, sc.Type, src, sc.RequireBody, sc.BinaryMode, sc.Timeout, sc.MaxSize, sc.Argument, code)
+			arg := expandArguments(sc.Argument, o.Arguments)
+			rule, err := rewrite.NewScriptRule(sc.Match, sc.Name, sc.Type, src, sc.RequireBody, sc.BinaryMode, sc.Timeout, sc.MaxSize, arg, code)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: fmt.Sprintf("script %q skipped: %v", sc.Name, err)})
 				continue
@@ -180,6 +232,68 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 		}
 	}
 	return e, warns
+}
+
+var argPlaceholderRe = regexp.MustCompile(`\$\{args\.([A-Za-z0-9_.-]+)\}`)
+
+func expandArguments(val any, specs map[string]ArgumentSpec) any {
+	if val == nil || len(specs) == 0 {
+		return val
+	}
+	switch v := val.(type) {
+	case string:
+		return argPlaceholderRe.ReplaceAllStringFunc(v, func(m string) string {
+			sub := argPlaceholderRe.FindStringSubmatch(m)
+			if len(sub) < 2 {
+				return m
+			}
+			spec, ok := specs[sub[1]]
+			if !ok {
+				return m
+			}
+			return formatArgDefault(spec.Default)
+		})
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			if s, ok := item.(string); ok {
+				if sub := argPlaceholderRe.FindStringSubmatch(s); len(sub) == 2 && sub[0] == s {
+					if spec, exists := specs[sub[1]]; exists {
+						out[k] = spec.Default
+						continue
+					}
+				}
+			}
+			out[k] = expandArguments(item, specs)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = expandArguments(item, specs)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func formatArgDefault(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case bool:
+		return strconv.FormatBool(x)
+	case int, int64, uint64, float64:
+		return fmt.Sprint(x)
+	default:
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+		return fmt.Sprint(x)
+	}
 }
 
 func resolveScript(loader *script.Loader, o *Override, name string) (string, error) {

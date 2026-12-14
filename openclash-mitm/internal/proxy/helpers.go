@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/vernesong/OpenClash/openclash-mitm/internal/rewrite"
 )
@@ -152,4 +155,75 @@ func decodeBody(body []byte, encoding string, limit int64) ([]byte, string, erro
 		return out, encoding, nil
 	}
 	return nil, "", fmt.Errorf("unsupported Content-Encoding %q", encoding)
+}
+
+var errSNIPeeked = errors.New("sni peeked")
+
+type readOnlyConn struct {
+	r io.Reader
+}
+
+func (c readOnlyConn) Read(p []byte) (int, error)       { return c.r.Read(p) }
+func (c readOnlyConn) Write([]byte) (int, error)        { return 0, errSNIPeeked }
+func (c readOnlyConn) Close() error                     { return nil }
+func (c readOnlyConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c readOnlyConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c readOnlyConn) SetDeadline(time.Time) error      { return nil }
+func (c readOnlyConn) SetReadDeadline(time.Time) error  { return nil }
+func (c readOnlyConn) SetWriteDeadline(time.Time) error { return nil }
+
+// peekClientHelloSNI extracts the TLS Server Name Indication (SNI) from the
+// leading TLS ClientHello record without consuming bytes from the stream.
+// The returned *bufio.Reader must replace br so any bytes read beyond br's
+// internal buffer size remain available for subsequent TLS handshakes or passthrough.
+func peekClientHelloSNI(br *bufio.Reader) (string, *bufio.Reader) {
+	hdr, err := br.Peek(5)
+	if err != nil || len(hdr) < 5 || hdr[0] != 0x16 || hdr[1] != 0x03 {
+		return "", br
+	}
+	recLen := int(hdr[3])<<8 | int(hdr[4])
+	if recLen <= 0 || recLen > 16384 {
+		return "", br
+	}
+	total := 5 + recLen
+	var rec []byte
+	if total <= br.Size() {
+		if peeked, perr := br.Peek(total); perr == nil {
+			rec = peeked
+		}
+	}
+	if rec == nil {
+		buf := make([]byte, total)
+		n, rerr := io.ReadFull(br, buf)
+		br = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(buf[:n]), br), 4096)
+		if rerr != nil || n < total {
+			return "", br
+		}
+		rec = buf[:n]
+	}
+	var sni string
+	srv := tls.Server(readOnlyConn{r: bytes.NewReader(rec)}, &tls.Config{
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			sni = chi.ServerName
+			return nil, errSNIPeeked
+		},
+	})
+	_ = srv.Handshake()
+	sni = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sni)), ".")
+	return sni, br
+}
+
+// isUpgradeRequest reports whether r asks to switch protocols (for example WebSocket).
+func isUpgradeRequest(r *http.Request) bool {
+	if r == nil || strings.TrimSpace(r.Header.Get("Upgrade")) == "" {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }

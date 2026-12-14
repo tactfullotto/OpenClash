@@ -274,13 +274,57 @@ type ScriptRule struct {
 // Match reports whether the script applies to url.
 func (r *ScriptRule) Match(url string) bool { return matches(r.pattern, url) }
 
+// MockRule is a compiled http.mock entry that answers matching requests locally.
+type MockRule struct {
+	Source     string
+	MatchRaw   string
+	pattern    *regexp2.Regexp
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+}
+
+// NewMockRule compiles an http.mock entry.
+func NewMockRule(source, match string, statusCode int, headers map[string]string, body []byte) (*MockRule, error) {
+	re, err := compileRegex(match)
+	if err != nil {
+		return nil, fmt.Errorf("invalid mock match %q: %w", match, err)
+	}
+	if statusCode <= 0 {
+		statusCode = http.StatusOK
+	}
+	h := make(http.Header, len(headers))
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	return &MockRule{
+		Source:     source,
+		MatchRaw:   match,
+		pattern:    re,
+		StatusCode: statusCode,
+		Headers:    h,
+		Body:       append([]byte(nil), body...),
+	}, nil
+}
+
 // Engine is a compiled, immutable set of rewrite rules.
 type Engine struct {
 	Hosts   *HostMatcher
 	URL     []*URLRule
 	Header  []*HeaderRule
 	Body    []*BodyRule
+	Mocks   []*MockRule
 	Scripts []*ScriptRule
+}
+
+// MatchMock returns the first http.mock rule matching url.
+func (e *Engine) MatchMock(url string) *MockRule {
+	for _, r := range e.Mocks {
+		if matches(r.pattern, url) {
+			return r
+		}
+	}
+	return nil
 }
 
 // MatchScripts returns every script of the phase that matches url, in order.

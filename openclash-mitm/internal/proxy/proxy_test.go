@@ -64,16 +64,40 @@ func fakeUpstream(t *testing.T, origin string, seen *atomic.Int32) string {
 }
 
 type env struct {
-	client   *http.Client
-	origin   *httptest.Server
-	authorit *ca.Authority
-	tunnels  *atomic.Int32
+	client    *http.Client
+	origin    *httptest.Server
+	authorit  *ca.Authority
+	tunnels   *atomic.Int32
+	proxyAddr string
 }
 
 func setup(t *testing.T, override string) *env {
 	t.Helper()
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/ws":
+			if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				http.Error(w, "missing upgrade", http.StatusBadRequest)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: dummy\r\n\r\n")
+			_ = rw.Flush()
+			line, err := rw.ReadString('\n')
+			if err == nil {
+				_, _ = rw.WriteString("echo:" + line)
+				_ = rw.Flush()
+			}
+			return
 		case "/gzip":
 			w.Header().Set("Content-Encoding", "gzip")
 			zw := gzip.NewWriter(w)
@@ -132,7 +156,7 @@ func setup(t *testing.T, override string) *env {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       10 * time.Second,
 	}
-	return &env{client: client, origin: origin, authorit: authority, tunnels: &tunnels}
+	return &env{client: client, origin: origin, authorit: authority, tunnels: &tunnels, proxyAddr: ln.Addr().String()}
 }
 
 const testOverride = `
@@ -875,5 +899,293 @@ script-providers:
 	_, m = getJSON(t, client, req)
 	if m["respBig"] != true || m["origin"] != "payload-longer-than-ten-bytes" {
 		t.Errorf("multi-resp = %v", m)
+	}
+}
+
+func TestHTTPMockJSONAndGRPC(t *testing.T) {
+	override := `
+http:
+  mitm:
+    - "api.mitm.test"
+    - "grpc.mitm.test"
+  mock:
+    - match: '^https://api\.mitm\.test/mock/json$'
+      status-code: 200
+      headers:
+        Content-Type: 'application/json; charset=utf-8'
+      text: '{"mocked":true}'
+    - match: '^https://grpc\.mitm\.test/svc/DefaultWords$'
+      status-code: 200
+      base64: AAAAAAA=
+      headers:
+        Content-Type: application/grpc
+        grpc-status: '0'
+`
+	e := setup(t, override)
+
+	req, _ := http.NewRequest(http.MethodGet, "https://api.mitm.test/mock/json", nil)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != `{"mocked":true}` || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("json mock = %d %q %v", resp.StatusCode, b, resp.Header)
+	}
+	if e.tunnels.Load() != 0 {
+		t.Errorf("mock request must not dial upstream, tunnels=%d", e.tunnels.Load())
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, "https://grpc.mitm.test/svc/DefaultWords", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Header.Set("Content-Type", "application/grpc")
+	resp, err = e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.ProtoMajor != 2 || len(b) != 5 || !bytes.Equal(b, []byte{0, 0, 0, 0, 0}) {
+		t.Fatalf("grpc mock = %d proto=%s body=%x", resp.StatusCode, resp.Proto, b)
+	}
+	if resp.Trailer.Get("Grpc-Status") != "0" {
+		t.Errorf("grpc trailer Grpc-Status = %q (headers=%v, trailers=%v)", resp.Trailer.Get("Grpc-Status"), resp.Header, resp.Trailer)
+	}
+	if e.tunnels.Load() != 0 {
+		t.Errorf("grpc mock request must not dial upstream, tunnels=%d", e.tunnels.Load())
+	}
+}
+
+func TestMITMDecryptsIPConnectUsingSNI(t *testing.T) {
+	e := setup(t, testOverride)
+	pool := x509.NewCertPool()
+	pool.AddCert(e.authorit.Cert)
+
+	// 1. Raw IP CONNECT (simulating mihomo TLS sniffer with override-destination: false)
+	// with matching SNI "api.mitm.test" must be decrypted and rewritten.
+	raw, err := net.DialTimeout("tcp", e.proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_, _ = fmt.Fprintf(raw, "CONNECT 198.51.100.77:443 HTTP/1.1\r\nHost: 198.51.100.77:443\r\n\r\n")
+	br := bufio.NewReader(raw)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+	tc := tls.Client(raw, &tls.Config{ServerName: "api.mitm.test", RootCAs: pool, NextProtos: []string{"http/1.1"}})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("TLS handshake with MITM CA failed: %v", err)
+	}
+	if gotIssuer := tc.ConnectionState().PeerCertificates[0].Issuer.CommonName; gotIssuer != e.authorit.Cert.Subject.CommonName {
+		t.Fatalf("expected MITM cert issuer %q, got %q", e.authorit.Cert.Subject.CommonName, gotIssuer)
+	}
+	_, _ = fmt.Fprintf(tc, "GET /json HTTP/1.1\r\nHost: api.mitm.test\r\nConnection: close\r\n\r\n")
+	hresp, err := http.ReadResponse(bufio.NewReader(tc), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("ReadResponse failed: %v", err)
+	}
+	body, _ := io.ReadAll(hresp.Body)
+	hresp.Body.Close()
+	if hresp.Header.Get("X-Rewritten") != "1" || !strings.Contains(string(body), `"vip":true`) {
+		t.Fatalf("IP+SNI rewrite failed: headers=%v body=%q", hresp.Header, body)
+	}
+
+	// 2. Raw IP CONNECT with non-matching SNI "untouched.example" must passthrough cleanly without MITM cert.
+	raw2, err := net.DialTimeout("tcp", e.proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw2.Close()
+	_, _ = fmt.Fprintf(raw2, "CONNECT 198.51.100.77:443 HTTP/1.1\r\nHost: 198.51.100.77:443\r\n\r\n")
+	br2 := bufio.NewReader(raw2)
+	resp2, err := http.ReadResponse(br2, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT2 failed: resp=%v err=%v", resp2, err)
+	}
+	tc2 := tls.Client(raw2, &tls.Config{ServerName: "untouched.example", InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	if err := tc2.Handshake(); err != nil {
+		t.Fatalf("passthrough TLS handshake failed: %v", err)
+	}
+	if gotIssuer := tc2.ConnectionState().PeerCertificates[0].Issuer.CommonName; gotIssuer == e.authorit.Cert.Subject.CommonName {
+		t.Fatalf("non-matching SNI must not be MITM'd, got issuer %q", gotIssuer)
+	}
+}
+
+func TestMITMWebSocketUpgradeOverH2Origin(t *testing.T) {
+	// Include a catch-all body-rewrite on api.mitm.test so we also verify
+	// ModifyResponse does not attempt to buffer a 101 Switching Protocols stream.
+	override := `
+http:
+  mitm:
+    - "api.mitm.test"
+  header-rewrite:
+    - ^https://api\.mitm\.test response-add X-WS-Rewritten 1
+  body-rewrite:
+    - ^https://api\.mitm\.test response-replace-regex foo bar
+`
+	e := setup(t, override)
+	pool := x509.NewCertPool()
+	pool.AddCert(e.authorit.Cert)
+
+	raw, err := net.DialTimeout("tcp", e.proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_, _ = fmt.Fprintf(raw, "CONNECT api.mitm.test:443 HTTP/1.1\r\nHost: api.mitm.test:443\r\n\r\n")
+	br := bufio.NewReader(raw)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+	tc := tls.Client(raw, &tls.Config{ServerName: "api.mitm.test", RootCAs: pool, NextProtos: []string{"http/1.1"}})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("TLS handshake failed: %v", err)
+	}
+	_, _ = fmt.Fprintf(tc, "GET /ws HTTP/1.1\r\nHost: api.mitm.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	tbr := bufio.NewReader(tc)
+	wsResp, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("WS ReadResponse failed: %v", err)
+	}
+	if wsResp.StatusCode != http.StatusSwitchingProtocols || !strings.EqualFold(wsResp.Header.Get("Upgrade"), "websocket") {
+		t.Fatalf("expected 101 WebSocket upgrade, got %d %v", wsResp.StatusCode, wsResp.Header)
+	}
+	if wsResp.Header.Get("X-WS-Rewritten") != "1" {
+		t.Errorf("expected response header-rewrite on 101, got %v", wsResp.Header)
+	}
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(tc, "ping\n"); err != nil {
+		t.Fatalf("write over upgraded WS failed: %v", err)
+	}
+	line, err := tbr.ReadString('\n')
+	if err != nil || line != "echo:ping\n" {
+		t.Fatalf("read over upgraded WS = %q err=%v, want %q", line, err, "echo:ping\n")
+	}
+}
+
+func TestMITMUpstreamHTTP2GRPCResponseScriptWithGzipAndTrailers(t *testing.T) {
+	gzPayload := gzipBytes(t, []byte("ad-payload"))
+	origFrame := make([]byte, 5+len(gzPayload))
+	origFrame[0] = 1 // compressed gRPC frame
+	origFrame[1] = byte(len(gzPayload) >> 24)
+	origFrame[2] = byte(len(gzPayload) >> 16)
+	origFrame[3] = byte(len(gzPayload) >> 8)
+	origFrame[4] = byte(len(gzPayload))
+	copy(origFrame[5:], gzPayload)
+
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Encoding", "gzip")
+		w.Header().Add("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(origFrame)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	defer origin.Close()
+
+	override := `
+http:
+  mitm:
+    - "grpc.mitm.test"
+  script:
+    - match: ^https://grpc\.mitm\.test/bilibili\.app\.viewunite\.v1\.View/View$
+      name: grpc-clean
+      type: response
+      require-body: true
+      binary-mode: true
+script-providers:
+  grpc-clean:
+    payload: |
+      const raw = $response.body;
+      if (!(raw instanceof Uint8Array) || raw.length < 5 || raw[0] !== 1) {
+        throw new Error("expected compressed gRPC frame");
+      }
+      // Re-encode uncompressed gRPC frame: [0, 0, 0, 0, 5, 'c','l','e','a','n']
+      const out = new Uint8Array([0, 0, 0, 0, 5, 99, 108, 101, 97, 110]);
+      // Simulate Biliverse gr() on bili-universal adding grpc-status to headers.
+      $response.headers["grpc-status"] = "0";
+      $response.body = out;
+      $done($response);
+`
+	dir := t.TempDir()
+	authority, _, err := ca.LoadOrGenerate(filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := stash.Parse("grpc-test", []byte(override))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := script.NewLoader(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, warns := stash.Compile([]*stash.Override{o}, nil, &stash.CompileOptions{Loader: loader})
+	if len(warns) > 0 {
+		t.Fatalf("warnings: %v", warns)
+	}
+	runner, err := script.NewRunner(filepath.Join(dir, "store"), "", "test", true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tunnels atomic.Int32
+	upstream := fakeUpstream(t, origin.Listener.Addr().String(), &tunnels)
+	srv := New(Config{Upstream: upstream, SkipServerCertVerify: true, MaxBodySize: 1 << 20},
+		authority, engine, runner, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(authority.Cert)
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:              http.ProxyURL(proxyURL),
+			TLSClientConfig:    &tls.Config{RootCAs: pool},
+			ForceAttemptHTTP2:  true,
+			DisableCompression: true,
+		},
+		Timeout: 10 * time.Second,
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, "https://grpc.mitm.test/bilibili.app.viewunite.v1.View/View", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Header.Set("Content-Type", "application/grpc")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody := []byte{0, 0, 0, 0, 5, 'c', 'l', 'e', 'a', 'n'}
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+		t.Fatalf("status=%d proto=%s, want 200 HTTP/2", resp.StatusCode, resp.Proto)
+	}
+	if !bytes.Equal(body, wantBody) {
+		t.Fatalf("body = %x, want %x", body, wantBody)
+	}
+	if got := resp.Header.Get("Grpc-Encoding"); got != "" {
+		t.Errorf("Grpc-Encoding = %q, want empty for uncompressed frame", got)
+	}
+	if got := resp.Header.Get("Grpc-Status"); got != "" {
+		t.Errorf("initial header Grpc-Status = %q, want empty when DATA is present", got)
+	}
+	if got := resp.Header.Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length = %q, want empty for gRPC trailer stream", got)
+	}
+	if got := resp.Trailer.Get("Grpc-Status"); got != "0" {
+		t.Errorf("trailer Grpc-Status = %q, want 0 (headers=%v trailers=%v)", got, resp.Header, resp.Trailer)
 	}
 }
