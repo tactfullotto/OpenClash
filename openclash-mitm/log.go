@@ -25,9 +25,18 @@ func (c *cappedFile) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.size+int64(len(p)) > maxLogSize {
-		if err := c.f.Truncate(0); err == nil {
-			_, _ = c.f.Seek(0, io.SeekStart)
-			c.size = 0
+		if st, err := c.f.Stat(); err == nil {
+			c.size = st.Size()
+		}
+		if c.size+int64(len(p)) > maxLogSize {
+			err := c.f.Truncate(0)
+			if err != nil {
+				err = os.Truncate(c.f.Name(), 0)
+			}
+			if err == nil {
+				_, _ = c.f.Seek(0, io.SeekStart)
+				c.size = 0
+			}
 		}
 	}
 	n, err := c.f.Write(p)

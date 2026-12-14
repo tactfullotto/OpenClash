@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -17,8 +18,10 @@ func TestGenerateLoadAndIssue(t *testing.T) {
 	if err != nil || !generated {
 		t.Fatalf("LoadOrGenerate: %v generated=%v", err, generated)
 	}
-	if st, _ := os.Stat(keyPath); st.Mode().Perm() != 0o600 {
-		t.Errorf("key mode = %v", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if st, _ := os.Stat(keyPath); st.Mode().Perm() != 0o600 {
+			t.Errorf("key mode = %v", st.Mode().Perm())
+		}
 	}
 	again, generated, err := LoadOrGenerate(certPath, keyPath)
 	if err != nil || generated || again.Fingerprint() != a.Fingerprint() {

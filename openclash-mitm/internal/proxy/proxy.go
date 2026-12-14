@@ -321,6 +321,14 @@ func (s *Server) passthrough(c net.Conn, info *connInfo, reason string) {
 func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 	info, _ := r.Context().Value(ctxKey{}).(*connInfo)
 	origURL := requestURL(r, info)
+	origHost := r.Host
+	origURLHost := ""
+	if u, err := parseURL(origURL); err == nil {
+		origURLHost = u.Host
+		if origHost == "" {
+			origHost = origURLHost
+		}
+	}
 	eng := s.engine.Load()
 	reqScripts := eng.MatchScripts(rewrite.PhaseRequest, origURL)
 	respScripts := eng.MatchScripts(rewrite.PhaseResponse, origURL)
@@ -375,8 +383,21 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hadHostHeader := r.Header.Get("Host") != ""
+	if !hadHostHeader && origHost != "" {
+		r.Header.Set("Host", origHost)
+	}
 	if applied := eng.ApplyHeaders(rewrite.PhaseRequest, origURL, r.Header); len(applied) > 0 {
 		s.log.Info("header-rewrite", "phase", "request", "url", origURL, "rules", len(applied))
+	}
+	if !hadHostHeader {
+		vals := r.Header.Values("Host")
+		switch {
+		case len(vals) == 1 && vals[0] == origHost:
+			r.Header.Del("Host")
+		case len(vals) > 1 && vals[0] == origHost:
+			r.Header.Set("Host", vals[len(vals)-1])
+		}
 	}
 	if eng.HasBodyRules(rewrite.PhaseRequest, origURL) {
 		s.rewriteRequestBody(r, eng, origURL)
@@ -385,10 +406,16 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 	runRespScripts := s.scripts != nil && eng.HasScripts(rewrite.PhaseResponse, origURL)
 	needRespBody := rewriteRespBody || runRespScripts
 
+	outHost := targetURL.Host
+	if h := strings.TrimSpace(r.Header.Get("Host")); h != "" && h != origHost && (targetURL.Host == origHost || targetURL.Host == origURLHost) {
+		outHost = h
+	}
+
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL = targetURL
-			pr.Out.Host = targetURL.Host
+			pr.Out.Host = outHost
+			pr.Out.Header.Del("Host")
 			if needRespBody {
 				// Let the transport negotiate gzip and decode it transparently.
 				pr.Out.Header.Del("Accept-Encoding")
@@ -448,11 +475,15 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 			return nil, true
 		}
 		if bodyLoaded {
+			if rule.MaxSize > 0 && int64(len(body)) > rule.MaxSize {
+				s.log.Warn("script skipped, request body too large", "name", rule.Name, "limit", rule.MaxSize)
+				return nil, false
+			}
 			return body, true
 		}
-		bodyLoaded = true
 		if r.Body == nil || r.Body == http.NoBody {
 			body = nil
+			bodyLoaded = true
 			return body, true
 		}
 		limit := s.cfg.MaxBodySize
@@ -474,7 +505,7 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 			return nil, false
 		}
 		r.Body.Close()
-		decoded, encoding, err := decodeBody(raw, r.Header.Get("Content-Encoding"))
+		decoded, encoding, err := decodeBody(raw, r.Header.Get("Content-Encoding"), limit)
 		if err != nil {
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			s.log.Warn("script skipped, decode request body failed", "name", rule.Name, "err", err)
@@ -484,6 +515,7 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 			r.Header.Del("Content-Encoding")
 		}
 		body = decoded
+		bodyLoaded = true
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
@@ -497,6 +529,9 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 			continue
 		}
 		in := script.Input{URL: *origURL, Method: r.Method, Headers: r.Header.Clone()}
+		if r.Host != "" && in.Headers.Get("Host") == "" {
+			in.Headers.Set("Host", r.Host)
+		}
 		if rule.RequireBody {
 			in.Body = b
 		}
@@ -550,12 +585,16 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 			return nil, true
 		}
 		if bodyLoaded {
+			if rule.MaxSize > 0 && int64(len(body)) > rule.MaxSize {
+				s.log.Warn("script skipped, response body too large", "name", rule.Name, "limit", rule.MaxSize)
+				return nil, false
+			}
 			return body, true
 		}
-		bodyLoaded = true
 		if resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusNoContent ||
 			resp.StatusCode == http.StatusNotModified || req.Method == http.MethodHead {
 			body = nil
+			bodyLoaded = true
 			return body, true
 		}
 		limit := s.cfg.MaxBodySize
@@ -577,7 +616,7 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 			return nil, false
 		}
 		resp.Body.Close()
-		decoded, encoding, err := decodeBody(raw, resp.Header.Get("Content-Encoding"))
+		decoded, encoding, err := decodeBody(raw, resp.Header.Get("Content-Encoding"), limit)
 		if err != nil {
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			s.log.Warn("script skipped, decode response failed", "name", rule.Name, "err", err)
@@ -587,6 +626,7 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 			resp.Header.Del("Content-Encoding")
 		}
 		body = decoded
+		bodyLoaded = true
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		resp.ContentLength = int64(len(body))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
@@ -602,6 +642,9 @@ func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng 
 		in := script.Input{
 			URL: url, Method: req.Method, Headers: req.Header.Clone(),
 			HasResponse: true, Status: resp.StatusCode, RespHeaders: resp.Header.Clone(),
+		}
+		if req.Host != "" && in.Headers.Get("Host") == "" {
+			in.Headers.Set("Host", req.Host)
 		}
 		if rule.RequireBody {
 			in.RespBody = b
@@ -677,7 +720,7 @@ func (s *Server) rewriteRequestBody(r *http.Request, eng *rewrite.Engine, url st
 		return
 	}
 	r.Body.Close()
-	decoded, encoding, err := decodeBody(body, r.Header.Get("Content-Encoding"))
+	decoded, encoding, err := decodeBody(body, r.Header.Get("Content-Encoding"), s.cfg.MaxBodySize)
 	if err != nil {
 		s.log.Warn("body-rewrite skipped, encoded request body", "url", url, "err", err)
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -721,7 +764,7 @@ func (s *Server) rewriteResponseBody(resp *http.Response, eng *rewrite.Engine, u
 		return
 	}
 	resp.Body.Close()
-	decoded, encoding, err := decodeBody(body, resp.Header.Get("Content-Encoding"))
+	decoded, encoding, err := decodeBody(body, resp.Header.Get("Content-Encoding"), s.cfg.MaxBodySize)
 	if err != nil {
 		s.log.Warn("body-rewrite skipped", "url", url, "err", err)
 		resp.Body = io.NopCloser(bytes.NewReader(body))

@@ -42,19 +42,81 @@ func (l *listFlag) Set(v string) error {
 }
 
 type overrideFlags struct {
-	files listFlag
-	dirs  listFlag
-	hosts listFlag
+	files    listFlag
+	dirs     listFlag
+	hosts    listFlag
+	manifest string
 }
 
 func (o *overrideFlags) register(fs *flag.FlagSet) {
 	fs.Var(&o.files, "override", "Stash override file (repeatable)")
 	fs.Var(&o.dirs, "override-dir", "directory of *.stoverride / *.yaml overrides (repeatable)")
 	fs.Var(&o.hosts, "hosts", "extra MITM hostnames, comma separated (repeatable)")
+	fs.StringVar(&o.manifest, "manifest", "", "file listing override=<path> and host=<pattern> lines, re-read on reload")
 }
 
-func (o *overrideFlags) paths() []string {
-	paths := append([]string(nil), o.files...)
+func parseManifest(path string) (files []string, hosts []string, err error) {
+	if path == "" {
+		return nil, nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "override":
+			files = append(files, v)
+		case "host":
+			hosts = append(hosts, v)
+		}
+	}
+	return files, hosts, nil
+}
+
+func (o *overrideFlags) resolve(log *slog.Logger) ([]string, []string) {
+	paths := make([]string, 0, len(o.files))
+	seen := make(map[string]bool, len(o.files))
+	addPath := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for _, f := range o.files {
+		addPath(f)
+	}
+	hosts := append([]string(nil), o.hosts...)
+	if o.manifest != "" {
+		mFiles, mHosts, err := parseManifest(o.manifest)
+		if err != nil {
+			if log != nil {
+				log.Warn("manifest read failed", "path", o.manifest, "err", err)
+			}
+		} else {
+			for _, f := range mFiles {
+				addPath(f)
+			}
+			hosts = append(hosts, mHosts...)
+		}
+	}
 	for _, d := range o.dirs {
 		var found []string
 		for _, pat := range []string{"*.stoverride", "*.yaml", "*.yml"} {
@@ -62,17 +124,60 @@ func (o *overrideFlags) paths() []string {
 			found = append(found, m...)
 		}
 		sort.Strings(found)
-		paths = append(paths, found...)
+		for _, f := range found {
+			addPath(f)
+		}
 	}
-	return paths
+	return paths, hosts
 }
 
-func (o *overrideFlags) load(log *slog.Logger) []*stash.Override {
-	overrides, errs := stash.LoadAll(o.paths())
+func (o *overrideFlags) load(log *slog.Logger) ([]*stash.Override, []string) {
+	paths, hosts := o.resolve(log)
+	overrides, errs := stash.LoadAll(paths)
 	for _, err := range errs {
-		log.Error("override skipped", "err", err)
+		if log != nil {
+			log.Error("override skipped", "err", err)
+		}
 	}
-	return overrides
+	return overrides, hosts
+}
+
+func hasSkippedScriptWarning(warns []stash.Warning) bool {
+	for _, w := range warns {
+		if strings.Contains(w.Msg, "script ") && strings.Contains(w.Msg, "skipped") {
+			return true
+		}
+	}
+	return false
+}
+
+func waitUpstreamAndReload(ctx context.Context, upstream string, interval, timeout time.Duration, reload func(), log *slog.Logger) {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	dialer := net.Dialer{Timeout: interval}
+	for {
+		c, err := dialer.DialContext(ctx, "tcp", upstream)
+		if err == nil {
+			_ = c.Close()
+			if log != nil {
+				log.Info("upstream reachable, reloading overrides", "upstream", upstream)
+			}
+			reload()
+			return
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			if ctx.Err() == nil && log != nil {
+				log.Warn("upstream still unreachable after startup wait", "upstream", upstream, "timeout", timeout)
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func main() {
@@ -160,37 +265,60 @@ func cmdRun(args []string) error {
 	}
 	compileOpts := &stash.CompileOptions{Loader: loader}
 
-	compile := func() *rewrite.Engine {
-		overrides := ov.load(log)
-		engine, warns := stash.Compile(overrides, ov.hosts, compileOpts)
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+
+	compile := func() (*rewrite.Engine, []stash.Warning) {
+		overrides, hosts := ov.load(log)
+		engine, warns := stash.Compile(overrides, hosts, compileOpts)
 		for _, w := range warns {
 			log.Warn("override", "warning", w.String())
 		}
 		log.Info("rules loaded", "overrides", len(overrides), "url-rewrite", len(engine.URL),
 			"header-rewrite", len(engine.Header), "body-rewrite", len(engine.Body), "script", len(engine.Scripts))
-		return engine
+		return engine, warns
 	}
+	initialEngine, initialWarns := compile()
 	srv := proxy.New(proxy.Config{
 		Listen:               *listen,
 		Upstream:             *upstream,
 		SkipServerCertVerify: *skipVerify,
 		MaxBodySize:          *maxBody,
 		BypassTTL:            *bypassTTL,
-	}, authority, compile(), runner, log)
+	}, authority, initialEngine, runner, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 	go func() {
-		for range hup {
-			log.Info("reloading overrides")
-			srv.SetEngine(compile())
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				log.Info("reloading overrides")
+				eng, _ := compile()
+				srv.SetEngine(eng)
+			}
 		}
 	}()
 
 	var wg sync.WaitGroup
+	if *upstream != "" && hasSkippedScriptWarning(initialWarns) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waitUpstreamAndReload(ctx, *upstream, 500*time.Millisecond, 15*time.Second, func() {
+				eng, _ := compile()
+				srv.SetEngine(eng)
+			}, log)
+		}()
+	}
 	if *certListen != "" {
 		cs := &http.Server{Addr: *certListen, Handler: proxy.CertHandler(authority), ReadHeaderTimeout: 10 * time.Second}
 		wg.Add(1)
@@ -204,10 +332,6 @@ func cmdRun(args []string) error {
 		go func() { <-ctx.Done(); _ = cs.Close() }()
 	}
 
-	ln, err := net.Listen("tcp", *listen)
-	if err != nil {
-		return err
-	}
 	log.Info("openclash-mitm started", "version", version, "listen", *listen, "upstream", *upstream)
 	err = srv.Serve(ctx, ln)
 	stop()
@@ -232,18 +356,18 @@ func cmdClashPatch(args []string) error {
 	}
 	log, closeLog, _ := newLogger("", "info")
 	defer closeLog()
-	overrides := ov.load(log)
+	overrides, hosts := ov.load(log)
 	res, err := clashpatch.PatchFile(*config, overrides, clashpatch.Options{
 		EnginePort:  *enginePort,
 		OutPort:     *outPort,
 		SourceCIDRs: src,
-		ExtraHosts:  ov.hosts,
+		ExtraHosts:  hosts,
 		BlockQUIC:   *blockQUIC,
 	})
 	if err != nil {
 		return err
 	}
-	_, compileWarns := stash.Compile(overrides, ov.hosts, nil)
+	_, compileWarns := stash.Compile(overrides, hosts, nil)
 	for _, w := range compileWarns {
 		fmt.Println("WARN", w.String())
 	}
@@ -294,17 +418,18 @@ func cmdCheck(args []string) error {
 	var ov overrideFlags
 	ov.register(fs)
 	_ = fs.Parse(args)
-	overrides, errs := stash.LoadAll(ov.paths())
+	paths, hosts := ov.resolve(nil)
+	overrides, errs := stash.LoadAll(paths)
 	for _, err := range errs {
 		fmt.Println("ERROR", err)
 	}
 	loader, _ := script.NewLoader(os.TempDir(), nil)
-	engine, warns := stash.Compile(overrides, ov.hosts, &stash.CompileOptions{Loader: loader})
+	engine, warns := stash.Compile(overrides, hosts, &stash.CompileOptions{Loader: loader})
 	for _, w := range warns {
 		fmt.Println("WARN", w.String())
 	}
 	fmt.Printf("overrides=%d mitm-hosts=%d url-rewrite=%d header-rewrite=%d body-rewrite=%d script=%d\n",
-		len(overrides), len(stash.MITMHosts(overrides, ov.hosts)), len(engine.URL), len(engine.Header), len(engine.Body), len(engine.Scripts))
+		len(overrides), len(stash.MITMHosts(overrides, hosts)), len(engine.URL), len(engine.Header), len(engine.Body), len(engine.Scripts))
 	if len(errs) > 0 {
 		return errors.New("some overrides failed to load")
 	}

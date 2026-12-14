@@ -3,7 +3,9 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -522,5 +524,356 @@ script-providers:
 	}
 	if tunnels.Load() == 0 {
 		// local response should not hit upstream; script-json should
+	}
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func zlibBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func flateBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestDecodeBodyLimit(t *testing.T) {
+	exact := bytes.Repeat([]byte("a"), 1024)
+	over := bytes.Repeat([]byte("a"), 65536)
+
+	cases := []struct {
+		name     string
+		encoding string
+		pack     func(*testing.T, []byte) []byte
+	}{
+		{"gzip", "gzip", gzipBytes},
+		{"zlib", "deflate", zlibBytes},
+		{"raw-flate", "deflate", flateBytes},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, enc, err := decodeBody(tc.pack(t, exact), tc.encoding, 1024)
+			if err != nil || enc != tc.encoding || !bytes.Equal(out, exact) {
+				t.Fatalf("at limit: err=%v enc=%q len=%d", err, enc, len(out))
+			}
+			if _, _, err := decodeBody(tc.pack(t, over), tc.encoding, 1024); err == nil {
+				t.Fatalf("expected error for oversized %s body", tc.name)
+			}
+		})
+	}
+}
+
+func setupScriptEnv(t *testing.T, override string, maxBody int64, handler http.HandlerFunc) (*http.Client, *httptest.Server) {
+	t.Helper()
+	origin := httptest.NewUnstartedServer(handler)
+	origin.StartTLS()
+	t.Cleanup(origin.Close)
+
+	dir := t.TempDir()
+	authority, _, err := ca.LoadOrGenerate(filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := stash.Parse("test", []byte(override))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := script.NewLoader(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, warns := stash.Compile([]*stash.Override{o}, nil, &stash.CompileOptions{Loader: loader})
+	if len(warns) > 0 {
+		t.Fatalf("warnings: %v", warns)
+	}
+	runner, err := script.NewRunner(filepath.Join(dir, "store"), "", "test", true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tunnels atomic.Int32
+	upstream := fakeUpstream(t, origin.Listener.Addr().String(), &tunnels)
+	srv := New(Config{Upstream: upstream, SkipServerCertVerify: true, MaxBodySize: maxBody},
+		authority, engine, runner, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(authority.Cert)
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:              http.ProxyURL(proxyURL),
+			TLSClientConfig:    &tls.Config{RootCAs: pool},
+			DisableCompression: true,
+		},
+		Timeout: 10 * time.Second,
+	}
+	return client, origin
+}
+
+func TestOversizedGzipBombSkipped(t *testing.T) {
+	// Highly compressible 32KB payload compresses to < 200 bytes, easily passing
+	// readLimited(1024), while expanding far past MaxBodySize (1024).
+	plain := append([]byte(`{"vip":false,"pad":"`), bytes.Repeat([]byte("A"), 32<<10)...)
+	plain = append(plain, []byte(`"}`)...)
+	bomb := gzipBytes(t, plain)
+	if len(bomb) >= 1024 {
+		t.Fatalf("expected compressed bomb < 1024 bytes, got %d", len(bomb))
+	}
+
+	override := `
+http:
+  mitm:
+    - "*.mitm.test"
+  body-rewrite:
+    - ^https://api\.mitm\.test/bomb-resp response-replace-regex '"vip":false' '"vip":true'
+    - ^https://api\.mitm\.test/bomb-req request-replace-regex '"vip":false' '"vip":true'
+`
+	var gotReqEncoding string
+	var gotReqBody []byte
+	client, _ := setupScriptEnv(t, override, 1024, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bomb-resp":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(bomb)
+		case "/bomb-req":
+			gotReqEncoding = r.Header.Get("Content-Encoding")
+			gotReqBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	// Response gzip bomb: Range header prevents http.Transport from auto-decompressing
+	// so rewriteResponseBody exercises decodeBody directly.
+	req, _ := http.NewRequest(http.MethodGet, "https://api.mitm.test/bomb-resp", nil)
+	req.Header.Set("Range", "bytes=0-")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Errorf("response Content-Encoding = %q, want gzip", resp.Header.Get("Content-Encoding"))
+	}
+	if !bytes.Equal(body, bomb) {
+		t.Errorf("response body altered: got %d bytes, want raw compressed %d bytes", len(body), len(bomb))
+	}
+
+	// Request gzip bomb: rewriteRequestBody must skip and preserve raw compressed bytes + Content-Encoding.
+	req, _ = http.NewRequest(http.MethodPost, "https://api.mitm.test/bomb-req", bytes.NewReader(bomb))
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if gotReqEncoding != "gzip" {
+		t.Errorf("request Content-Encoding at origin = %q, want gzip", gotReqEncoding)
+	}
+	if !bytes.Equal(gotReqBody, bomb) {
+		t.Errorf("request body at origin altered: got %d bytes, want raw compressed %d bytes", len(gotReqBody), len(bomb))
+	}
+}
+
+func TestHostHeaderInScriptsAndRewrite(t *testing.T) {
+	override := `
+http:
+  mitm:
+    - "*.mitm.test"
+  header-rewrite:
+    - ^https://api\.mitm\.test/hdr-replace request-replace Host replaced.mitm.test
+    - ^https://api\.mitm\.test/hdr-add request-add Host added.mitm.test
+  script:
+    - match: ^https://api\.mitm\.test/script-see
+      name: req-see-host
+      type: request
+    - match: ^https://api\.mitm\.test/script-see
+      name: resp-see-host
+      type: response
+      require-body: true
+    - match: ^https://api\.mitm\.test/script-set-host
+      name: req-set-host
+      type: request
+    - match: ^https://api\.mitm\.test/script-set-url
+      name: req-set-url
+      type: request
+script-providers:
+  req-see-host:
+    payload: |
+      let h = $request.headers;
+      h["X-Req-Saw-Host"] = h["Host"] || "";
+      $done({headers: h});
+  resp-see-host:
+    payload: |
+      let o = JSON.parse($response.body);
+      o.respSawHost = $request.headers["Host"] || "";
+      $done({body: JSON.stringify(o)});
+  req-set-host:
+    payload: |
+      let h = $request.headers;
+      h["Host"] = "script-host.mitm.test";
+      $done({headers: h});
+  req-set-url:
+    payload: |
+      $done({url: "https://other.mitm.test/rewritten", headers: $request.headers});
+`
+	client, _ := setupScriptEnv(t, override, 1<<20, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"host":       r.Host,
+			"path":       r.URL.Path,
+			"reqSawHost": r.Header.Get("X-Req-Saw-Host"),
+		})
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "https://api.mitm.test/script-see", nil)
+	_, m := getJSON(t, client, req)
+	if m["reqSawHost"] != "api.mitm.test" || m["respSawHost"] != "api.mitm.test" || m["host"] != "api.mitm.test" {
+		t.Errorf("script-see = %v", m)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, "https://api.mitm.test/script-set-host", nil)
+	_, m = getJSON(t, client, req)
+	if m["host"] != "script-host.mitm.test" {
+		t.Errorf("script-set-host origin r.Host = %v, want script-host.mitm.test", m["host"])
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, "https://api.mitm.test/script-set-url", nil)
+	_, m = getJSON(t, client, req)
+	if m["host"] != "other.mitm.test" || m["path"] != "/rewritten" {
+		t.Errorf("script-set-url = %v, want host=other.mitm.test path=/rewritten", m)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, "https://api.mitm.test/hdr-replace", nil)
+	_, m = getJSON(t, client, req)
+	if m["host"] != "replaced.mitm.test" {
+		t.Errorf("hdr-replace origin r.Host = %v, want replaced.mitm.test", m["host"])
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, "https://api.mitm.test/hdr-add", nil)
+	_, m = getJSON(t, client, req)
+	if m["host"] != "added.mitm.test" {
+		t.Errorf("hdr-add origin r.Host = %v, want added.mitm.test", m["host"])
+	}
+}
+
+func TestMultiScriptEnsureBodyMaxSize(t *testing.T) {
+	override := `
+http:
+  mitm:
+    - "*.mitm.test"
+  script:
+    - match: ^https://api\.mitm\.test/multi-req
+      name: req-tiny
+      type: request
+      require-body: true
+      max-size: 10
+    - match: ^https://api\.mitm\.test/multi-req
+      name: req-big
+      type: request
+      require-body: true
+      max-size: 4096
+    - match: ^https://api\.mitm\.test/multi-resp
+      name: resp-tiny
+      type: response
+      require-body: true
+      max-size: 10
+    - match: ^https://api\.mitm\.test/multi-resp
+      name: resp-big
+      type: response
+      require-body: true
+      max-size: 4096
+script-providers:
+  req-tiny:
+    payload: |
+      $done({body: "tiny-should-not-run"});
+  req-big:
+    payload: |
+      let o = JSON.parse($request.body);
+      o.reqBig = true;
+      $done({body: JSON.stringify(o)});
+  resp-tiny:
+    payload: |
+      $done({body: "tiny-should-not-run"});
+  resp-big:
+    payload: |
+      let o = JSON.parse($response.body);
+      o.respBig = true;
+      $done({body: JSON.stringify(o)});
+`
+	client, _ := setupScriptEnv(t, override, 1<<20, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/multi-req":
+			b, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+		case "/multi-resp":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"origin":"payload-longer-than-ten-bytes","respBig":false}`))
+		}
+	})
+
+	// Request phase: plain body > 10 bytes. Script 1 (max-size 10) must skip and stitch
+	// the body back; Script 2 (max-size 4096) must still read the full body.
+	reqBody := `{"payload":"longer-than-ten-bytes","reqBig":false}`
+	req, _ := http.NewRequest(http.MethodPost, "https://api.mitm.test/multi-req", strings.NewReader(reqBody))
+	_, m := getJSON(t, client, req)
+	if m["reqBig"] != true || m["payload"] != "longer-than-ten-bytes" {
+		t.Errorf("multi-req plain = %v", m)
+	}
+
+	// Request phase: gzip-compressed body whose decoded size > 10 bytes (so Script 1
+	// fails either readLimited or decodeBody), Script 2 (max-size 4096) must still decode & mutate.
+	gzReq := gzipBytes(t, []byte(reqBody))
+	req, _ = http.NewRequest(http.MethodPost, "https://api.mitm.test/multi-req", bytes.NewReader(gzReq))
+	req.Header.Set("Content-Encoding", "gzip")
+	_, m = getJSON(t, client, req)
+	if m["reqBig"] != true || m["payload"] != "longer-than-ten-bytes" {
+		t.Errorf("multi-req gzip = %v", m)
+	}
+
+	// Response phase: body > 10 bytes. Script 1 (max-size 10) skips; Script 2 reads full stitched body.
+	req, _ = http.NewRequest(http.MethodGet, "https://api.mitm.test/multi-resp", nil)
+	_, m = getJSON(t, client, req)
+	if m["respBig"] != true || m["origin"] != "payload-longer-than-ten-bytes" {
+		t.Errorf("multi-resp = %v", m)
 	}
 }

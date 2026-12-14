@@ -21,6 +21,8 @@ const (
 	// ListenerName is the mihomo inbound the engine sends decrypted traffic
 	// back through, so it is routed by the original rules.
 	ListenerName = "openclash-mitm-out"
+	// markerComment tags YAML nodes injected by Patch so re-patching is idempotent.
+	markerComment = "openclash-mitm"
 )
 
 var builtinPolicies = map[string]bool{
@@ -87,6 +89,42 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 	removeNamed(proxies, ProxyName)
 	listeners := seqOf(root, "listeners")
 	removeNamed(listeners, ListenerName)
+	if rp := get(root, "rule-providers"); rp != nil && rp.Kind == yaml.MappingNode {
+		kept := rp.Content[:0]
+		for i := 0; i+1 < len(rp.Content); i += 2 {
+			if hasMappingEntryMarker(rp.Content[i], rp.Content[i+1]) {
+				continue
+			}
+			kept = append(kept, rp.Content[i], rp.Content[i+1])
+		}
+		rp.Content = kept
+		if len(rp.Content) == 0 {
+			deleteKey(root, "rule-providers")
+		}
+	}
+	if h := get(root, "hosts"); h != nil && h.Kind == yaml.MappingNode {
+		kept := h.Content[:0]
+		for i := 0; i+1 < len(h.Content); i += 2 {
+			if hasMappingEntryMarker(h.Content[i], h.Content[i+1]) || h.Content[i+1].Value == mitmDNSHost {
+				continue
+			}
+			kept = append(kept, h.Content[i], h.Content[i+1])
+		}
+		h.Content = kept
+		if len(h.Content) == 0 {
+			deleteKey(root, "hosts")
+		}
+	}
+	if r := get(root, "rules"); r != nil && r.Kind == yaml.SequenceNode {
+		kept := r.Content[:0]
+		for _, item := range r.Content {
+			if hasMarker(item) || strings.Contains(item.Value, "IN-NAME,"+ListenerName) {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		r.Content = kept
+	}
 
 	policies := map[string]bool{ProxyName: true}
 	for k := range builtinPolicies {
@@ -117,7 +155,9 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 				warn("%s: rule-provider %s skipped: %v", o.DisplayName(), name, err)
 				continue
 			}
-			providers.Content = append(providers.Content, scalar(name), pn)
+			k := scalar(name)
+			k.LineComment = markerComment
+			providers.Content = append(providers.Content, k, pn)
 			providerNames[name] = true
 			res.RuleProviders++
 		}
@@ -157,7 +197,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 			}
 			injected = append(injected, q.top("REJECT"))
 		}
-		route := and(hosts)
+		route := and(simple("NETWORK", "TCP"), hosts)
 		if src != nil {
 			route.Children = append(route.Children, src)
 		}
@@ -184,10 +224,12 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 			continue
 		}
 		seenRules[r] = true
-		nodes = append(nodes, scalar(r))
+		n := scalar(r)
+		n.LineComment = markerComment
+		nodes = append(nodes, n)
 	}
 	for _, n := range rules.Content {
-		if strings.Contains(n.Value, "IN-NAME,"+ListenerName) || seenRules[n.Value] {
+		if hasMarker(n) || strings.Contains(n.Value, "IN-NAME,"+ListenerName) || seenRules[n.Value] {
 			continue
 		}
 		seenRules[n.Value] = true
@@ -393,6 +435,9 @@ const mitmDNSHost = "198.18.0.2"
 
 // injectDNSHosts writes Clash hosts entries for MITM hostnames.
 func injectDNSHosts(root *yaml.Node, hostList []string) {
+	if len(hostList) == 0 {
+		return
+	}
 	hosts := mapOf(root, "hosts")
 	seen := map[string]bool{}
 	for _, raw := range hostList {
@@ -402,11 +447,33 @@ func injectDNSHosts(root *yaml.Node, hostList []string) {
 		}
 		seen[key] = true
 		if n := get(hosts, key); n != nil {
-			n.Kind, n.Tag, n.Value = yaml.ScalarNode, "!!str", mitmDNSHost
+			n.Kind, n.Tag, n.Value, n.LineComment = yaml.ScalarNode, "!!str", mitmDNSHost, markerComment
 			continue
 		}
-		hosts.Content = append(hosts.Content, scalar(key), scalar(mitmDNSHost))
+		val := scalar(mitmDNSHost)
+		val.LineComment = markerComment
+		hosts.Content = append(hosts.Content, scalar(key), val)
 	}
+	if len(hosts.Content) == 0 {
+		deleteKey(root, "hosts")
+	}
+}
+
+func hasMarker(n *yaml.Node) bool {
+	return n != nil && strings.Contains(n.LineComment, markerComment)
+}
+
+func hasMappingEntryMarker(k, v *yaml.Node) bool {
+	if hasMarker(k) || hasMarker(v) {
+		return true
+	}
+	if v != nil && strings.Contains(v.HeadComment, markerComment) {
+		return true
+	}
+	if v != nil && v.Kind == yaml.MappingNode && len(v.Content) > 0 && strings.Contains(v.Content[0].HeadComment, markerComment) {
+		return true
+	}
+	return false
 }
 
 func clashHostKey(raw string) string {

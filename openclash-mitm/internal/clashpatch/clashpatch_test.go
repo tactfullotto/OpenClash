@@ -30,6 +30,7 @@ type patched struct {
 	Proxies       []map[string]any          `yaml:"proxies"`
 	Listeners     []map[string]any          `yaml:"listeners"`
 	RuleProviders map[string]map[string]any `yaml:"rule-providers"`
+	Hosts         map[string]any            `yaml:"hosts"`
 	Rules         []string                  `yaml:"rules"`
 }
 
@@ -62,7 +63,7 @@ func TestPatchWeatherKitAllClients(t *testing.T) {
 		"DOMAIN,tether.edge.apple,REJECT-DROP",
 		"AND,((OR,((IP-ASN,714,no-resolve),(IP-ASN,6185,no-resolve))),(AND,((NETWORK,UDP),(DST-PORT,443)))),REJECT-DROP",
 		"AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,weatherkit.apple.com)),REJECT",
-		"AND,((DOMAIN,weatherkit.apple.com),(NOT,((IN-NAME,openclash-mitm-out)))),OpenClash-MITM",
+		"AND,((NETWORK,TCP),(DOMAIN,weatherkit.apple.com),(NOT,((IN-NAME,openclash-mitm-out)))),OpenClash-MITM",
 		"DOMAIN-SUFFIX,apple.com,Proxy",
 		"MATCH,DIRECT",
 	}
@@ -90,7 +91,7 @@ func TestPatchScopedToClients(t *testing.T) {
 		t.Errorf("override rule not scoped: %s", p.Rules[0])
 	}
 	route := p.Rules[4]
-	if route != "AND,((DOMAIN,weatherkit.apple.com),"+src+",(NOT,((IN-NAME,openclash-mitm-out)))),OpenClash-MITM" {
+	if route != "AND,((NETWORK,TCP),(DOMAIN,weatherkit.apple.com),"+src+",(NOT,((IN-NAME,openclash-mitm-out)))),OpenClash-MITM" {
 		t.Errorf("route = %s", route)
 	}
 	for _, r := range p.Rules {
@@ -144,7 +145,7 @@ rule-providers:
 		t.Errorf("warnings = %v", res.Warnings)
 	}
 	route := p.Rules[len(want)]
-	for _, part := range []string{"(DOMAIN-SUFFIX,demo.com)", `(DOMAIN-REGEX,^api-.\.demo\.net$)`, "(IP-CIDR,10.0.0.1/32,no-resolve)", "(DOMAIN,plain.demo.org)"} {
+	for _, part := range []string{"(NETWORK,TCP)", "(DOMAIN-SUFFIX,demo.com)", `(DOMAIN-REGEX,^api-.\.demo\.net$)`, "(IP-CIDR,10.0.0.1/32,no-resolve)", "(DOMAIN,plain.demo.org)"} {
 		if !strings.Contains(route, part) {
 			t.Errorf("route %s missing %s", route, part)
 		}
@@ -162,15 +163,49 @@ rule-providers:
 }
 
 func TestPatchIsIdempotentAndKeepsAnchors(t *testing.T) {
+	extra, err := stash.Parse("extra", []byte(`
+name: extra
+http:
+  force-http-engine:
+    - boxjs.com
+rules:
+  - RULE-SET,extra-set,REJECT
+rule-providers:
+  extra-set:
+    behavior: domain
+    url: https://example.com/extra.list
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts := Options{EnginePort: 7899, OutPort: 7898, BlockQUIC: true}
-	p1, _, once := run(t, baseConfig, []*stash.Override{weatherKit(t)}, opts)
-	pRepeat, _, _ := run(t, string(once), []*stash.Override{weatherKit(t)}, opts)
+	p1, _, once := run(t, baseConfig, []*stash.Override{weatherKit(t), extra}, opts)
+	if p1.RuleProviders["extra-set"] == nil {
+		t.Fatalf("expected extra-set provider in first patch:\n%s", once)
+	}
+	if p1.Hosts["boxjs.com"] != mitmDNSHost {
+		t.Fatalf("expected boxjs.com=%s host in first patch, got %v:\n%s", mitmDNSHost, p1.Hosts, once)
+	}
+	pRepeat, _, _ := run(t, string(once), []*stash.Override{weatherKit(t), extra}, opts)
 	if len(pRepeat.Rules) != len(p1.Rules) {
 		t.Fatalf("repeated patch duplicated rules: got %d, want %d", len(pRepeat.Rules), len(p1.Rules))
 	}
 	p, _, twice := run(t, string(once), nil, opts)
 	if strings.Count(string(twice), "IN-NAME,openclash-mitm-out") != 0 {
 		t.Errorf("stale route rule kept:\n%s", twice)
+	}
+	wantBaseRules := []string{"DOMAIN-SUFFIX,apple.com,Proxy", "MATCH,DIRECT"}
+	if strings.Join(p.Rules, "\n") != strings.Join(wantBaseRules, "\n") {
+		t.Errorf("stale override or QUIC rules kept:\n%s\nwant:\n%s", strings.Join(p.Rules, "\n"), strings.Join(wantBaseRules, "\n"))
+	}
+	if p.RuleProviders["extra-set"] != nil {
+		t.Errorf("stale injected rule-provider kept:\n%s", twice)
+	}
+	if p.RuleProviders["existing"] == nil {
+		t.Errorf("pre-existing rule-provider was removed:\n%s", twice)
+	}
+	if len(p.Hosts) != 0 || strings.Contains(string(twice), mitmDNSHost) || strings.Contains(string(twice), "hosts:") {
+		t.Errorf("stale %s host kept:\n%s", mitmDNSHost, twice)
 	}
 	for _, px := range p.Proxies {
 		if px["name"] == ProxyName {
@@ -182,6 +217,17 @@ func TestPatchIsIdempotentAndKeepsAnchors(t *testing.T) {
 	}
 	if !strings.Contains(string(once), "&hk") {
 		t.Error("YAML anchors were dropped")
+	}
+
+	// Also verify rule-providers key is deleted when empty, and pre-existing user hosts are preserved.
+	minimalCfg := "proxies: []\nhosts:\n  my.local: 192.168.1.1\nrules:\n  - MATCH,DIRECT\n"
+	_, _, minOnce := run(t, minimalCfg, []*stash.Override{extra}, opts)
+	pMin, _, minTwice := run(t, string(minOnce), nil, opts)
+	if strings.Contains(string(minTwice), "rule-providers:") {
+		t.Errorf("empty rule-providers key was not deleted:\n%s", minTwice)
+	}
+	if pMin.Hosts["my.local"] != "192.168.1.1" || pMin.Hosts["boxjs.com"] != nil {
+		t.Errorf("hosts after clean = %v, want only my.local=192.168.1.1", pMin.Hosts)
 	}
 }
 

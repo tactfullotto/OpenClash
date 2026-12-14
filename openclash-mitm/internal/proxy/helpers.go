@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,8 +98,25 @@ func readLimited(r io.Reader, limit int64) (data []byte, ok bool, err error) {
 	return data, int64(len(data)) <= limit, nil
 }
 
+var errDecodedTooLarge = errors.New("decoded body exceeds limit")
+
+func readDecoded(r io.Reader, limit int64) ([]byte, error) {
+	if limit > 0 {
+		out, err := io.ReadAll(io.LimitReader(r, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(out)) > limit {
+			return nil, fmt.Errorf("%w (%d bytes)", errDecodedTooLarge, limit)
+		}
+		return out, nil
+	}
+	return io.ReadAll(r)
+}
+
 // decodeBody undoes Content-Encoding. It returns the encoding that was removed.
-func decodeBody(body []byte, encoding string) ([]byte, string, error) {
+// When limit > 0, decompressed reads are bounded to limit bytes.
+func decodeBody(body []byte, encoding string, limit int64) ([]byte, string, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", "identity":
 		return body, "", nil
@@ -108,7 +126,7 @@ func decodeBody(body []byte, encoding string) ([]byte, string, error) {
 			return nil, "", fmt.Errorf("gzip: %w", err)
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(zr)
+		out, err := readDecoded(zr, limit)
 		if err != nil {
 			return nil, "", fmt.Errorf("gzip: %w", err)
 		}
@@ -116,11 +134,18 @@ func decodeBody(body []byte, encoding string) ([]byte, string, error) {
 	case "deflate":
 		// HTTP "deflate" is meant to be zlib wrapped, but raw deflate is common.
 		if zr, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
-			if out, err := io.ReadAll(zr); err == nil {
+			out, rerr := readDecoded(zr, limit)
+			_ = zr.Close()
+			if rerr == nil {
 				return out, encoding, nil
 			}
+			if errors.Is(rerr, errDecodedTooLarge) {
+				return nil, "", fmt.Errorf("deflate: %w", rerr)
+			}
 		}
-		out, err := io.ReadAll(flate.NewReader(bytes.NewReader(body)))
+		fr := flate.NewReader(bytes.NewReader(body))
+		defer fr.Close()
+		out, err := readDecoded(fr, limit)
 		if err != nil {
 			return nil, "", fmt.Errorf("deflate: %w", err)
 		}
