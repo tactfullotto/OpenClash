@@ -1,0 +1,306 @@
+name: Release OpenClash MITM
+
+on:
+  push:
+    tags:
+      - "v*-mitm-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.48.101-mitm-20261214)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  Build_LuCI:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: ipk, sdk_dir: SDK }
+          - { name: apk, sdk_dir: SNAPSDK }
+    steps:
+      - name: Checkout OpenClash Source
+        uses: actions/checkout@v6
+
+      - name: Install Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install build-essential curl git tar zstd xz-utils unzip jq file gawk rsync gettext python3 python3-pyelftools python3-setuptools
+
+      - name: Download OpenWrt SDK (${{ matrix.target.name }})
+        run: |
+          set -e
+          mkdir -p tmp
+          if [ "${{ matrix.target.name }}" = "ipk" ]; then
+            SDK_PATH="releases/22.03.0/targets/x86/64/openwrt-sdk-22.03.0-x86-64_gcc-11.2.0_musl.Linux-x86_64.tar.xz"
+            curl -SLf --connect-timeout 30 --retry 3 "https://downloads.openwrt.org/${SDK_PATH}" -o ./tmp/SDK.tar.xz \
+              || curl -SLf --connect-timeout 30 --retry 3 "https://archive.openwrt.org/${SDK_PATH}" -o ./tmp/SDK.tar.xz \
+              || curl -SLfk --connect-timeout 30 --retry 2 "https://mirrors.pku.edu.cn/openwrt/${SDK_PATH}" -o ./tmp/SDK.tar.xz
+            cd tmp
+            tar xf SDK.tar.xz
+            mv openwrt-sdk-* SDK
+          else
+            BASE_URL="https://downloads.openwrt.org/snapshots/targets/x86/64/"
+            SDK_NAME=$(curl -sf "$BASE_URL" | grep -oE 'openwrt-sdk-x86-64[^"<>'\'']+\.tar\.zst' | head -n 1)
+            if [ -z "$SDK_NAME" ] || ! curl -SLf --connect-timeout 30 --retry 3 "${BASE_URL}${SDK_NAME}" -o ./tmp/SNAPSDK.tar.zst; then
+              BASE_URL2="https://mirrors.pku.edu.cn/files/openwrt/snapshots/targets/x86/64/"
+              SDK_NAME=$(curl -sf "$BASE_URL2" | grep -oE 'openwrt-sdk-x86-64[^"<>'\'']+\.tar\.zst' | head -n 1)
+              curl -SLfk --connect-timeout 30 --retry 2 "${BASE_URL2}${SDK_NAME}" -o ./tmp/SNAPSDK.tar.zst
+            fi
+            cd tmp
+            zstd -d SNAPSDK.tar.zst
+            tar xf SNAPSDK.tar
+            SDK_DIR=$(tar tf SNAPSDK.tar | head -n 1 | cut -d/ -f1)
+            mv "$SDK_DIR" SNAPSDK
+          fi
+
+      - name: Copy OpenClash Source Codes
+        run: |
+          set -e
+          mkdir -p tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash
+          cp -rf ./luci-app-openclash/. tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/
+          if [ "${{ matrix.target.name }}" = "apk" ]; then
+            find tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash -type f -name "Makefile" -exec sed -i 's/DEPENDS:=+dnsmasq-full/DEPENDS:=+dnsmasq-full +luci-compat/g' {} \;
+          fi
+
+      - name: Update Third-Party Resources
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          CHNR_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/china_ip_route.ipset
+          CHNR6_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/china_ip6_route.ipset
+          ZASHBOARD_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/usr/share/openclash/ui/zashboard
+          METACUBEXD_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/usr/share/openclash/ui/metacubexd
+          GEOSITE_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/GeoSite.dat
+          COUNTRY_MMDB_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/Country.mmdb
+
+          mkdir -p tmp
+          if curl -fsSL --connect-timeout 15 --retry 2 https://ispip.clang.cn/all_cn.txt -o tmp/china_ip_route.ipset && [ -s tmp/china_ip_route.ipset ]; then
+            mkdir -p "$(dirname "$CHNR_PATH")"
+            cp tmp/china_ip_route.ipset "$CHNR_PATH"
+          fi
+          if curl -fsSL --connect-timeout 15 --retry 2 https://ispip.clang.cn/all_cn_ipv6.txt -o tmp/china_ip6_route.ipset && [ -s tmp/china_ip6_route.ipset ]; then
+            mkdir -p "$(dirname "$CHNR6_PATH")"
+            cp tmp/china_ip6_route.ipset "$CHNR6_PATH"
+          fi
+
+          mkdir -p tmp/metacubexd_zip
+          curl -fsSL --retry 3 https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip -o tmp/metacubexd.zip
+          unzip -q -o tmp/metacubexd.zip -d tmp/metacubexd_zip
+          mkdir -p "$METACUBEXD_PATH"
+          rm -rf "$METACUBEXD_PATH"/*
+          cp -rf tmp/metacubexd_zip/metacubexd-gh-pages/* "$METACUBEXD_PATH"
+
+          mkdir -p tmp/zashboard_zip
+          curl -fsSL --retry 3 https://github.com/Zephyruso/zashboard/releases/latest/download/dist-cdn-fonts.zip -o tmp/zashboard.zip
+          unzip -q -o tmp/zashboard.zip -d tmp/zashboard_zip
+          mkdir -p "$ZASHBOARD_PATH"
+          rm -rf "$ZASHBOARD_PATH"/*
+          cp -rf tmp/zashboard_zip/dist/* "$ZASHBOARD_PATH"
+
+          FONTS_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/www/luci-static/resources/openclash/fonts
+          mkdir -p "$FONTS_PATH"
+          TWEMOJI_FONT=$(ls tmp/zashboard_zip/dist/assets/TwemojiMozilla-flags-*.woff2 2>/dev/null | head -1 || true)
+          if [ -n "$TWEMOJI_FONT" ]; then
+            cp "$TWEMOJI_FONT" "$FONTS_PATH/TwemojiMozilla-flags.woff2"
+          fi
+
+          curl -fsSL --retry 3 "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" -o tmp/GeoSite.dat
+          mkdir -p "$(dirname "$GEOSITE_PATH")"
+          cp tmp/GeoSite.dat "$GEOSITE_PATH"
+
+          curl -fsSL --retry 3 "https://github.com/alecthw/mmdb_china_ip_list/releases/latest/download/Country-lite.mmdb" -o tmp/Country.mmdb
+          mkdir -p "$(dirname "$COUNTRY_MMDB_PATH")"
+          cp tmp/Country.mmdb "$COUNTRY_MMDB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build CodeMirror 6 Bundle & Minify CSS/JS
+        run: |
+          set -e
+          cd tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/tools/codemirror
+          npm install
+          npx esbuild entry.js --bundle --format=iife --global-name=CM6 --minify --target=es2019 --outfile=../../root/www/luci-static/resources/openclash/js/cm6.min.js --legal-comments=none --loader:.css=text
+          JS_DIR="../../root/www/luci-static/resources/openclash/js"
+          for js in "$JS_DIR"/*.js; do
+            [ -f "$js" ] || continue
+            [ "$(basename "$js")" = "cm6.min.js" ] && continue
+            npx esbuild "$js" --minify --target=es2019 --outfile="$js.tmp"
+            mv "$js.tmp" "$js"
+          done
+          CSS_PATH="../../root/www/luci-static/resources/openclash/css/oc.css"
+          npx lightningcss --minify --targets 'iOS >= 12, safari >= 12, android >= 4.4' "$CSS_PATH" -o "$CSS_PATH.tmp"
+          mv "$CSS_PATH.tmp" "$CSS_PATH"
+          rm -rf node_modules
+
+      - name: Compile po2lmo
+        run: |
+          set -e
+          cd tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/tools/po2lmo
+          make && sudo make install
+
+      - name: Compile LuCI Package (${{ matrix.target.name }})
+        run: |
+          set -e
+          PKG_VER=$(grep '^PKG_VERSION:=' "${{ github.workspace }}/luci-app-openclash/Makefile" | cut -d= -f2 | tr -d '[:space:]')
+          cd tmp/${{ matrix.target.sdk_dir }}
+          if [ "${{ matrix.target.name }}" = "ipk" ]; then
+            make defconfig
+          fi
+          make package/luci-app-openclash/compile V=99 || { make defconfig && make package/luci-app-openclash/compile V=99; }
+          mkdir -p "${{ github.workspace }}/release_luci"
+          if [ "${{ matrix.target.name }}" = "ipk" ]; then
+            FOUND=$(find bin -type f -name "luci-app-openclash*.ipk" | head -n 1)
+            test -n "$FOUND"
+            cp -f "$FOUND" "${{ github.workspace }}/release_luci/luci-app-openclash_${PKG_VER}_all.ipk"
+          else
+            FOUND=$(find bin -type f -name "luci-app-openclash*.apk" | head -n 1)
+            test -n "$FOUND"
+            cp -f "$FOUND" "${{ github.workspace }}/release_luci/luci-app-openclash-${PKG_VER}.apk"
+          fi
+          ls -lh "${{ github.workspace }}/release_luci/"
+
+      - name: Upload LuCI Artifact (${{ matrix.target.name }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-luci-${{ matrix.target.name }}
+          path: release_luci/*
+
+  Build_MITM:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache-dependency-path: openclash-mitm/go.sum
+
+      - name: Vet And Test MITM Engine
+        working-directory: openclash-mitm
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Setup UPX
+        run: |
+          wget -q https://github.com/upx/upx/releases/download/v3.95/upx-3.95-amd64_linux.tar.xz
+          tar xf upx-3.95-amd64_linux.tar.xz
+          echo "upx=${{ github.workspace }}/upx-3.95-amd64_linux/upx" >> $GITHUB_ENV
+
+      - name: Cross-Compile Release MITM Binaries
+        working-directory: openclash-mitm
+        env:
+          CGO_ENABLED: 0
+        run: |
+          set -e
+          VERSION="$(date -u +%Y%m%d)-g$(git rev-parse --short HEAD)"
+          mkdir -p ../release_mitm
+          build_one() {
+            local goarch="$1" goamd64="$2" goarm="$3" gomips="$4" out="$5" upxflag="$6"
+            rm -rf ./bin && mkdir -p ./bin
+            GOOS=linux GOARCH="$goarch" GOAMD64="$goamd64" GOARM="$goarm" GOMIPS="$gomips" \
+              go build -trimpath -ldflags "-X main.version=${VERSION} -w -s -buildid=" -o ./bin/openclash-mitm .
+            chmod +x ./bin/openclash-mitm
+            ${upx} $upxflag ./bin/openclash-mitm || true
+            tar -zcvf "../release_mitm/openclash-mitm-linux-${out}.tar.gz" -C ./bin openclash-mitm
+          }
+          build_one amd64 v3 "" "" amd64 "--lzma --best"
+          build_one amd64 v1 "" "" amd64-compatible "--lzma --best"
+          build_one arm64 "" "" "" arm64 "--lzma --best"
+          build_one arm "" 7 "" armv7 "--lzma --best"
+          build_one mipsle "" "" softfloat mipsle-softfloat "--best"
+          ls -lh ../release_mitm/
+
+      - name: Upload MITM Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mitm-binaries
+          path: release_mitm/*
+
+  Publish_Release:
+    runs-on: ubuntu-latest
+    needs: [Build_LuCI, Build_MITM]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download All Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release_assets
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate Checksums and Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          PKG_VER=$(grep '^PKG_VERSION:=' ./luci-app-openclash/Makefile | cut -d= -f2 | tr -d '[:space:]')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          BUILD_DATE=$(date -u +%Y-%m-%d)
+
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cd ..
+
+          cat > RELEASE_NOTES.md <<EOF
+          ## Build
+          - Version: \`v${PKG_VER}\`
+          - Commit: \`${SHORT_SHA}\`
+          - Date: ${BUILD_DATE}
+
+          ## Highlights
+          - **Security**: Confine \`script-providers\` paths under \`/etc/openclash/mitm/scripts\` and enable \`no_new_privs\` on the \`procd\` sidecar instance.
+          - **Reliability & Memory Safety**: Bound gzip/zlib/flate decompression against zip-bombs, resync capped log size after external truncation, and add CA leaf-certificate singleflight deduplication.
+          - **Routing & Hot-Reload**: Scope \`OpenClash-MITM\` routing rule to \`NETWORK,TCP\` (preventing UDP/HTTP3 blackholing), make \`clash-patch\` fully idempotent across re-patches, and support dynamic \`--manifest\` \`SIGHUP\` hot-reload + non-blocking cold-boot script retries.
+          - **Stash JS Compatibility**: Implement full \`console.{log,info,warn,error,debug}\`, ES6 \`Proxy\` case-insensitive headers (supporting \`delete\`), \`\$request.headers.Host\` forwarding, multi-script \`ensureBody\` isolation, and per-run \`\$httpClient\` context cancellation.
+          - **LuCI & CI**: Preserve local uploaded \`.stoverride\` files across renames, bind certificate download server to LAN IP, improve dark-mode placeholder styling, and publish all 20 MITM architectures to \`core/<branch>/mitm/\` for one-click LuCI download.
+
+          ## Assets
+          - \`luci-app-openclash-${PKG_VER}.apk\` — OpenWrt \`apk\` LuCI package
+          - \`luci-app-openclash_${PKG_VER}_all.ipk\` — OpenWrt \`opkg\` LuCI package
+          - \`openclash-mitm-linux-amd64.tar.gz\` / \`amd64-compatible\` / \`arm64\` / \`armv7\` / \`mipsle-softfloat\` — MITM sidecar binaries (all 20 architectures are also published to the \`core\` branch for one-click download in LuCI)
+          - \`SHA256SUMS.txt\` — SHA-256 checksums
+
+          ## Install
+          \`\`\`sh
+          # OpenWrt (apk):
+          apk add --allow-untrusted ./luci-app-openclash-${PKG_VER}.apk
+
+          # OpenWrt (opkg):
+          opkg install ./luci-app-openclash_${PKG_VER}_all.ipk
+
+          # Optional manual MITM engine install (or click "Check And Update" in LuCI -> OpenClash -> HTTP(S) Rewrite):
+          tar -zxf openclash-mitm-linux-amd64.tar.gz
+          cp openclash-mitm /etc/openclash/core/openclash_mitm
+          chmod +x /etc/openclash/core/openclash_mitm
+          /etc/init.d/openclash restart
+          \`\`\`
+          EOF
+
+          TITLE="OpenClash MITM build ${TAG}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file RELEASE_NOTES.md
+            gh release upload "$TAG" ./release_assets/* --clobber
+          else
+            gh release create "$TAG" ./release_assets/* --title "$TITLE" --notes-file RELEASE_NOTES.md --latest
+          fi
