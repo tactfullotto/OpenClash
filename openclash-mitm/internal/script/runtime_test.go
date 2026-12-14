@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -219,5 +221,221 @@ func TestLoaderPayload(t *testing.T) {
 	code2, err := l.Load("demo2", Provider{Path: filepath.Join(dir, "x.js"), Payload: "payload-only"})
 	if err != nil || code2 != "payload-only" {
 		t.Fatalf("%q %v", code2, err)
+	}
+}
+
+type logEntry struct {
+	level slog.Level
+	log   string
+}
+
+type captureHandler struct {
+	mu      sync.Mutex
+	entries []logEntry
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	var msg string
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "log" {
+			msg = a.Value.String()
+		}
+		return true
+	})
+	h.mu.Lock()
+	h.entries = append(h.entries, logEntry{level: r.Level, log: msg})
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestConsoleAPILevels(t *testing.T) {
+	ch := &captureHandler{}
+	r, err := NewRunner(t.TempDir(), "", "test", true, slog.New(ch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := `
+console.log("l1", 2);
+console.info("i1");
+console.warn("w1");
+console.error("e1");
+console.debug("d1");
+$done({});
+`
+	if _, err := r.Run(rule(t, "^https://a", "console-test", "request", code, false), Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []logEntry{
+		{level: slog.LevelInfo, log: "l1 2"},
+		{level: slog.LevelInfo, log: "i1"},
+		{level: slog.LevelWarn, log: "w1"},
+		{level: slog.LevelError, log: "e1"},
+		{level: slog.LevelDebug, log: "d1"},
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if len(ch.entries) != len(want) {
+		t.Fatalf("entries = %+v, want %+v", ch.entries, want)
+	}
+	for i := range want {
+		if ch.entries[i] != want[i] {
+			t.Errorf("entry[%d] = %+v, want %+v", i, ch.entries[i], want[i])
+		}
+	}
+}
+
+func TestCaseInsensitiveHeadersProxy(t *testing.T) {
+	r := testRunner(t)
+	code := `
+if (!("content-type" in $response.headers)) throw new Error("has lowercase failed");
+if (!("CONTENT-TYPE" in $response.headers)) throw new Error("has uppercase failed");
+if ("x-missing" in $response.headers) throw new Error("has missing should be false");
+$response.headers["content-type"] = "text/plain";
+let ctKeys = Object.keys($response.headers).filter(k => k.toLowerCase() === "content-type");
+if (ctKeys.length !== 1 || ctKeys[0] !== "Content-Type") {
+  throw new Error("duplicate or non-canonical key: " + JSON.stringify(ctKeys));
+}
+delete $response.headers["x-remove-me"];
+if ("X-Remove-Me" in $response.headers || "x-remove-me" in $response.headers) {
+  throw new Error("delete failed");
+}
+$response.headers["X-Added"] = "v1";
+$response.headers["x-added"] = "v2";
+$done({headers: $response.headers});
+`
+	res, err := r.Run(rule(t, "^https://a", "ci-proxy", "response", code, false), Input{
+		URL: "https://a/", Method: "GET",
+		Headers:     http.Header{"User-Agent": []string{"UA/1"}},
+		HasResponse: true, Status: 200,
+		RespHeaders: http.Header{
+			"Content-Type": []string{"application/json"},
+			"X-Remove-Me":  []string{"gone"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy test failed: %v", err)
+	}
+	if res.Headers.Get("Content-Type") != "text/plain" {
+		t.Errorf("Content-Type = %q", res.Headers.Get("Content-Type"))
+	}
+	if res.Headers.Get("X-Remove-Me") != "" {
+		t.Errorf("X-Remove-Me was not deleted: %q", res.Headers.Get("X-Remove-Me"))
+	}
+	if res.Headers.Get("X-Added") != "v2" {
+		t.Errorf("X-Added = %q", res.Headers.Get("X-Added"))
+	}
+}
+
+func TestHTTPClientMultiValueHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "a=1")
+		w.Header().Add("Set-Cookie", "b=2")
+		w.Header().Add("X-Multi", "v1")
+		w.Header().Add("X-Multi", "v2")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	r := testRunner(t)
+	code := `
+$httpClient.get({url: "` + srv.URL + `", headers: $request.headers}, (err, resp, data) => {
+  if (err) { $done({body: "err:" + err}); return; }
+  $done({body: resp.headers["set-cookie"] + "|" + resp.headers["X-MULTI"]});
+});
+`
+	res, err := r.Run(rule(t, "^https://a", "multi-hdr", "response", code, true), Input{
+		URL: "https://a/", Method: "GET",
+		Headers:     http.Header{"X-Req": []string{"1"}},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte("{}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.Body) != "a=1, b=2|v1, v2" {
+		t.Fatalf("body = %q, want %q", string(res.Body), "a=1, b=2|v1, v2")
+	}
+}
+
+func TestHTTPClientAbortsOnDone(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer srv.Close()
+
+	r := testRunner(t)
+	code := `
+$httpClient.get({url: "` + srv.URL + `", timeout: 10}, () => {});
+setTimeout(() => $done({body: "early-done"}), 50);
+`
+	res, err := r.Run(rule(t, "^https://a", "abort-done", "response", code, true), Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte("{}"),
+	})
+	if err != nil || string(res.Body) != "early-done" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("server never received request")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight $httpClient request was not canceled on $done()")
+	}
+}
+
+func TestHTTPClientAbortsOnScriptTimeout(t *testing.T) {
+	canceled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer srv.Close()
+
+	r := testRunner(t)
+	rl, err := rewrite.NewScriptRule("^https://a", "abort-timeout", "response", "t", true, false, 1, 0, nil,
+		`$httpClient.get({url: "`+srv.URL+`", timeout: 10}, () => { $done({}); });`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl.Timeout = 120 * time.Millisecond
+
+	_, err = r.Run(rl, Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte("{}"),
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight $httpClient request was not canceled on script timeout")
+	}
+}
+
+func TestScriptImmediateTimeoutRace(t *testing.T) {
+	r := testRunner(t)
+	rl, err := rewrite.NewScriptRule("^https://a", "tiny-timeout", "request", "t", false, false, 1, 0, nil, `while (true) {}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl.Timeout = time.Nanosecond
+	for i := 0; i < 20; i++ {
+		_, err := r.Run(rl, Input{URL: "https://a/", Method: "GET", Headers: http.Header{}})
+		if err == nil {
+			t.Fatalf("iter %d: expected timeout error", i)
+		}
 	}
 }

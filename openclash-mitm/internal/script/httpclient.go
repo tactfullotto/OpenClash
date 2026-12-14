@@ -75,7 +75,7 @@ type httpResponse struct {
 	Body    any // string or []byte
 }
 
-func (h *HTTPClient) do(method string, opts any) (resp *httpResponse, errMsg string) {
+func (h *HTTPClient) do(parentCtx context.Context, method string, opts any) (resp *httpResponse, errMsg string) {
 	req, err := parseHTTPOpts(method, opts)
 	if err != nil {
 		return nil, err.Error()
@@ -84,7 +84,10 @@ func (h *HTTPClient) do(method string, opts any) (resp *httpResponse, errMsg str
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	var bodyReader io.Reader
@@ -129,7 +132,7 @@ func (h *HTTPClient) do(method string, opts any) (resp *httpResponse, errMsg str
 	headers := map[string]string{}
 	for k, vs := range httpResp.Header {
 		if len(vs) > 0 {
-			headers[k] = vs[0]
+			headers[k] = strings.Join(vs, ", ")
 		}
 	}
 	out := &httpResponse{Status: httpResp.StatusCode, Headers: headers}
@@ -146,7 +149,7 @@ func parseHTTPOpts(method string, opts any) (*httpRequest, error) {
 		Method:       strings.ToUpper(method),
 		AutoRedirect: true,
 	}
-	switch v := opts.(type) {
+	switch v := unwrapProxy(opts).(type) {
 	case string:
 		req.URL = v
 	case map[string]any:
@@ -156,10 +159,15 @@ func parseHTTPOpts(method string, opts any) (*httpRequest, error) {
 		if m, ok := v["method"].(string); ok && m != "" {
 			req.Method = strings.ToUpper(m)
 		}
-		if h, ok := v["headers"].(map[string]any); ok {
+		if h, ok := unwrapProxy(v["headers"]).(map[string]any); ok {
 			req.Headers = map[string]string{}
 			for hk, hv := range h {
-				req.Headers[hk] = fmt.Sprint(hv)
+				switch val := hv.(type) {
+				case []string:
+					req.Headers[hk] = strings.Join(val, ", ")
+				default:
+					req.Headers[hk] = fmt.Sprint(hv)
+				}
 			}
 		}
 		if t, ok := asFloat(v["timeout"]); ok && t > 0 {

@@ -50,10 +50,21 @@ func NewLoader(dir string, client *http.Client) (*Loader, error) {
 	return &Loader{Dir: dir, Client: client, cache: map[string]cachedScript{}}, nil
 }
 
+var downloadBackoffs = []time.Duration{
+	150 * time.Millisecond,
+	300 * time.Millisecond,
+	600 * time.Millisecond,
+	1200 * time.Millisecond,
+}
+
 // Load returns the JavaScript source for name using provider.
 func (l *Loader) Load(name string, p Provider) (string, error) {
-	if p.Path != "" {
-		b, err := os.ReadFile(p.Path)
+	resolvedPath, err := l.resolvePath(p.Path)
+	if err != nil {
+		return "", err
+	}
+	if resolvedPath != "" {
+		b, err := os.ReadFile(resolvedPath)
 		if err == nil && len(b) > 0 {
 			return string(b), nil
 		}
@@ -62,9 +73,9 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 		}
 	}
 	if strings.TrimSpace(p.Payload) != "" && p.URL == "" {
-		if p.Path != "" {
-			_ = os.MkdirAll(filepath.Dir(p.Path), 0o755)
-			_ = os.WriteFile(p.Path, []byte(p.Payload), 0o644)
+		if resolvedPath != "" {
+			_ = os.MkdirAll(filepath.Dir(resolvedPath), 0o755)
+			_ = os.WriteFile(resolvedPath, []byte(p.Payload), 0o644)
 		}
 		return p.Payload, nil
 	}
@@ -82,7 +93,7 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 	}
 	l.mu.Unlock()
 
-	cacheFile := l.cachePath(name, p)
+	cacheFile := l.cachePath(name, p, resolvedPath)
 	if fi, err := os.Stat(cacheFile); err == nil && time.Since(fi.ModTime()) < interval {
 		b, err := os.ReadFile(cacheFile)
 		if err == nil && len(b) > 0 {
@@ -105,9 +116,9 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 		}
 		_ = os.MkdirAll(filepath.Dir(cacheFile), 0o755)
 		_ = os.WriteFile(cacheFile, []byte(code), 0o644)
-		if p.Path != "" {
-			_ = os.MkdirAll(filepath.Dir(p.Path), 0o755)
-			_ = os.WriteFile(p.Path, []byte(code), 0o644)
+		if resolvedPath != "" && resolvedPath != cacheFile {
+			_ = os.MkdirAll(filepath.Dir(resolvedPath), 0o755)
+			_ = os.WriteFile(resolvedPath, []byte(code), 0o644)
 		}
 		l.remember(name, code)
 		return code, nil
@@ -122,15 +133,42 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 	return "", fmt.Errorf("script provider %q has no url, payload or cached file", name)
 }
 
+func (l *Loader) resolvePath(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	baseAbs, err := filepath.Abs(l.Dir)
+	if err != nil {
+		return "", fmt.Errorf("invalid script cache directory %q: %w", l.Dir, err)
+	}
+	var target string
+	if filepath.IsAbs(raw) {
+		target = filepath.Clean(raw)
+	} else if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid provider path %q: %w", raw, err)
+		}
+		target = filepath.Clean(abs)
+	} else {
+		target = filepath.Clean(filepath.Join(baseAbs, raw))
+	}
+	rel, err := filepath.Rel(baseAbs, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("provider path %q escapes script cache directory %q", raw, baseAbs)
+	}
+	return target, nil
+}
+
 func (l *Loader) remember(name, code string) {
 	l.mu.Lock()
 	l.cache[name] = cachedScript{code: code, fetched: time.Now()}
 	l.mu.Unlock()
 }
 
-func (l *Loader) cachePath(name string, p Provider) string {
-	if p.Path != "" {
-		return p.Path
+func (l *Loader) cachePath(name string, p Provider, resolvedPath string) string {
+	if resolvedPath != "" {
+		return resolvedPath
 	}
 	sum := sha1.Sum([]byte(name + "\n" + p.URL))
 	safe := sanitize(name)
@@ -138,9 +176,27 @@ func (l *Loader) cachePath(name string, p Provider) string {
 }
 
 func (l *Loader) download(p Provider) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= len(downloadBackoffs); attempt++ {
+		if attempt > 0 {
+			time.Sleep(downloadBackoffs[attempt-1])
+		}
+		code, retryable, err := l.downloadOnce(p)
+		if err == nil {
+			return code, nil
+		}
+		lastErr = err
+		if !retryable {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+func (l *Loader) downloadOnce(p Provider) (code string, retryable bool, err error) {
 	req, err := http.NewRequest(http.MethodGet, p.URL, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	for k, v := range p.Headers {
 		req.Header.Set(k, v)
@@ -150,20 +206,25 @@ func (l *Loader) download(p Provider) (string, error) {
 	}
 	resp, err := l.Client.Do(req)
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", true, fmt.Errorf("download %s: HTTP %d", p.URL, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("download %s: HTTP %d", p.URL, resp.StatusCode)
+		return "", false, fmt.Errorf("download %s: HTTP %d", p.URL, resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	if len(b) == 0 {
-		return "", fmt.Errorf("download %s: empty body", p.URL)
+		return "", false, fmt.Errorf("download %s: empty body", p.URL)
 	}
-	return string(b), nil
+	return string(b), false, nil
 }
 
 func sanitize(s string) string {

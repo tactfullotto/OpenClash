@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -136,13 +137,17 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 		defer func() { <-r.sem }()
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	loop := eventloop.NewEventLoop(eventloop.EnableConsole(false))
 	var (
-		mu     sync.Mutex
-		vmRef  *goja.Runtime
-		done   Result
-		doneOK bool
-		runErr error
+		mu       sync.Mutex
+		vmRef    *goja.Runtime
+		done     Result
+		doneOK   bool
+		timedOut bool
+		runErr   error
 	)
 	doneCh := make(chan struct{})
 	finish := func(res Result) {
@@ -156,6 +161,7 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 		if already {
 			return
 		}
+		cancel()
 		close(doneCh)
 		loop.StopNoWait()
 	}
@@ -163,6 +169,10 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 	loop.Start()
 	loop.RunOnLoop(func(vm *goja.Runtime) {
 		mu.Lock()
+		if timedOut || doneOK {
+			mu.Unlock()
+			return
+		}
 		vmRef = vm
 		mu.Unlock()
 		defer func() {
@@ -175,13 +185,19 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 				finish(Result{Kind: ResultNoop})
 			}
 		}()
-		if err := r.install(vm, loop, rule, in, finish); err != nil {
+		if err := r.install(ctx, vm, loop, rule, in, finish); err != nil {
 			mu.Lock()
 			if runErr == nil {
 				runErr = err
 			}
 			mu.Unlock()
 			finish(Result{Kind: ResultNoop})
+			return
+		}
+		mu.Lock()
+		stopped := timedOut || doneOK
+		mu.Unlock()
+		if stopped {
 			return
 		}
 		if _, err := vm.RunProgram(prog); err != nil {
@@ -198,8 +214,11 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 		mu.Lock()
 		already := doneOK
 		v := vmRef
-		if !already && runErr == nil {
-			runErr = fmt.Errorf("script timed out after %v", timeout)
+		if !already {
+			timedOut = true
+			if runErr == nil {
+				runErr = fmt.Errorf("script timed out after %v", timeout)
+			}
 		}
 		mu.Unlock()
 		if !already {
@@ -225,7 +244,7 @@ func (r *Runner) Run(rule *rewrite.ScriptRule, in Input) (Result, error) {
 	return done, nil
 }
 
-func (r *Runner) install(vm *goja.Runtime, loop *eventloop.EventLoop, rule *rewrite.ScriptRule, in Input, finish func(Result)) error {
+func (r *Runner) install(ctx context.Context, vm *goja.Runtime, loop *eventloop.EventLoop, rule *rewrite.ScriptRule, in Input, finish func(Result)) error {
 	installPolyfills(vm)
 
 	reqObj := vm.NewObject()
@@ -322,21 +341,28 @@ func (r *Runner) install(vm *goja.Runtime, loop *eventloop.EventLoop, rule *rewr
 	_ = vm.Set("$notification", notify)
 
 	console := vm.NewObject()
-	_ = console.Set("log", func(call goja.FunctionCall) goja.Value {
-		parts := make([]string, 0, len(call.Arguments))
-		for _, a := range call.Arguments {
-			parts = append(parts, stringifyJS(a))
+	logFn := func(emit func(string, ...any)) func(goja.FunctionCall) goja.Value {
+		return func(call goja.FunctionCall) goja.Value {
+			parts := make([]string, 0, len(call.Arguments))
+			for _, a := range call.Arguments {
+				parts = append(parts, stringifyJS(a))
+			}
+			emit("script", "name", rule.Name, "log", strings.Join(parts, " "))
+			return goja.Undefined()
 		}
-		r.Log.Info("script", "name", rule.Name, "log", strings.Join(parts, " "))
-		return goja.Undefined()
-	})
+	}
+	_ = console.Set("log", logFn(r.Log.Info))
+	_ = console.Set("info", logFn(r.Log.Info))
+	_ = console.Set("warn", logFn(r.Log.Warn))
+	_ = console.Set("error", logFn(r.Log.Error))
+	_ = console.Set("debug", logFn(r.Log.Debug))
 	_ = vm.Set("console", console)
 
 	httpObj := vm.NewObject()
 	for _, method := range []string{"get", "post", "put", "delete", "head", "options", "patch"} {
 		m := method
 		_ = httpObj.Set(m, func(call goja.FunctionCall) goja.Value {
-			return r.bindHTTP(vm, loop, m, call)
+			return r.bindHTTP(ctx, vm, loop, m, call)
 		})
 	}
 	_ = vm.Set("$httpClient", httpObj)
@@ -344,7 +370,7 @@ func (r *Runner) install(vm *goja.Runtime, loop *eventloop.EventLoop, rule *rewr
 	return nil
 }
 
-func (r *Runner) bindHTTP(vm *goja.Runtime, loop *eventloop.EventLoop, method string, call goja.FunctionCall) goja.Value {
+func (r *Runner) bindHTTP(ctx context.Context, vm *goja.Runtime, loop *eventloop.EventLoop, method string, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		return goja.Undefined()
 	}
@@ -356,9 +382,12 @@ func (r *Runner) bindHTTP(vm *goja.Runtime, loop *eventloop.EventLoop, method st
 		}
 	}
 	go func() {
-		resp, errMsg := r.HTTP.do(method, opts)
+		resp, errMsg := r.HTTP.do(ctx, method, opts)
+		if ctx.Err() != nil {
+			return
+		}
 		loop.RunOnLoop(func(runtime *goja.Runtime) {
-			if cb == nil {
+			if cb == nil || ctx.Err() != nil {
 				return
 			}
 			if errMsg != "" {
@@ -371,8 +400,7 @@ func (r *Runner) bindHTTP(vm *goja.Runtime, loop *eventloop.EventLoop, method st
 			for k, v := range resp.Headers {
 				_ = hObj.Set(k, v)
 			}
-			wrapCaseInsensitiveHeaders(runtime, hObj)
-			_ = respObj.Set("headers", hObj)
+			_ = respObj.Set("headers", wrapCaseInsensitiveHeaders(runtime, hObj))
 			var data goja.Value
 			switch b := resp.Body.(type) {
 			case []byte:
@@ -395,7 +423,7 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 	if goja.IsNull(call.Arguments[0]) {
 		return Result{Kind: ResultNoop}
 	}
-	exp := call.Arguments[0].Export()
+	exp := unwrapProxy(call.Arguments[0].Export())
 	m, ok := exp.(map[string]any)
 	if !ok {
 		// $done(non-object) treated as noop
@@ -419,7 +447,7 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 		res.BodySet = true
 	}
 	if raw, ok := m["response"]; ok {
-		if rm, ok := raw.(map[string]any); ok {
+		if rm, ok := unwrapProxy(raw).(map[string]any); ok {
 			dr := &DoneResponse{Status: http.StatusOK, Headers: make(http.Header)}
 			if st, ok := asInt(rm["status"]); ok {
 				dr.Status = st
@@ -436,11 +464,8 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 	return res
 }
 
-func headersToObject(vm *goja.Runtime, h http.Header) *goja.Object {
+func headersToObject(vm *goja.Runtime, h http.Header) goja.Value {
 	obj := vm.NewObject()
-	if h == nil {
-		return obj
-	}
 	for k, vs := range h {
 		if len(vs) == 1 {
 			_ = obj.Set(k, vs[0])
@@ -448,13 +473,35 @@ func headersToObject(vm *goja.Runtime, h http.Header) *goja.Object {
 			_ = obj.Set(k, vs)
 		}
 	}
-	wrapCaseInsensitiveHeaders(vm, obj)
+	return wrapCaseInsensitiveHeaders(vm, obj)
+}
+
+func wrapCaseInsensitiveHeaders(vm *goja.Runtime, obj *goja.Object) goja.Value {
+	if fn, ok := goja.AssertFunction(vm.Get("__ciHeaders")); ok {
+		if wrapped, err := fn(goja.Undefined(), obj); err == nil && wrapped != nil {
+			return wrapped
+		}
+	}
 	return obj
 }
 
-func wrapCaseInsensitiveHeaders(vm *goja.Runtime, obj *goja.Object) {
-	if fn, ok := goja.AssertFunction(vm.Get("__ciHeaders")); ok {
-		_, _ = fn(goja.Undefined(), obj)
+func unwrapProxy(v any) any {
+	for {
+		switch p := v.(type) {
+		case goja.Proxy:
+			t := p.Target()
+			if t == nil {
+				return nil
+			}
+			v = t.Export()
+		case *goja.Proxy:
+			if p == nil || p.Target() == nil {
+				return nil
+			}
+			v = p.Target().Export()
+		default:
+			return v
+		}
 	}
 }
 
@@ -497,12 +544,16 @@ func bytesToUint8Array(vm *goja.Runtime, b []byte) goja.Value {
 
 func anyToHeader(v any) http.Header {
 	h := make(http.Header)
-	switch m := v.(type) {
+	switch m := unwrapProxy(v).(type) {
 	case map[string]any:
 		for k, val := range m {
 			switch vv := val.(type) {
 			case string:
 				h.Set(k, vv)
+			case []string:
+				for _, item := range vv {
+					h.Add(k, item)
+				}
 			case []any:
 				for _, item := range vv {
 					h.Add(k, fmt.Sprint(item))
@@ -575,7 +626,7 @@ func stringifyJS(v goja.Value) string {
 	if goja.IsNull(v) {
 		return "null"
 	}
-	exp := v.Export()
+	exp := unwrapProxy(v.Export())
 	switch t := exp.(type) {
 	case string:
 		return t
@@ -629,20 +680,42 @@ const polyfillJS = `
 (function(g) {
   g.__ciHeaders = function(obj) {
     if (!obj || typeof obj !== 'object') return obj;
-    var proto = Object.create(Object.prototype);
-    Object.keys(obj).forEach(function(k) {
-      var lk = k.toLowerCase();
-      if (lk !== k && !Object.prototype.hasOwnProperty.call(obj, lk)) {
-        Object.defineProperty(proto, lk, {
-          configurable: true,
-          enumerable: false,
-          get: function() { return this[k]; },
-          set: function(v) { this[k] = v; }
-        });
+    if (typeof Proxy === 'undefined') return obj;
+    function findKey(target, prop) {
+      if (typeof prop !== 'string') return null;
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return prop;
+      var lp = prop.toLowerCase();
+      var keys = Object.keys(target);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].toLowerCase() === lp) return keys[i];
+      }
+      return null;
+    }
+    return new Proxy(obj, {
+      get: function(target, prop) {
+        var k = findKey(target, prop);
+        if (k !== null) return target[k];
+        return Reflect.get(target, prop, target);
+      },
+      set: function(target, prop, value) {
+        var k = findKey(target, prop);
+        if (k !== null) {
+          target[k] = value;
+          return true;
+        }
+        target[prop] = value;
+        return true;
+      },
+      has: function(target, prop) {
+        if (findKey(target, prop) !== null) return true;
+        return prop in target;
+      },
+      deleteProperty: function(target, prop) {
+        var k = findKey(target, prop);
+        if (k !== null) return delete target[k];
+        return delete target[prop];
       }
     });
-    if (Object.setPrototypeOf) Object.setPrototypeOf(obj, proto);
-    return obj;
   };
   if (typeof g.TextEncoder === 'undefined') {
     g.TextEncoder = function TextEncoder() {};

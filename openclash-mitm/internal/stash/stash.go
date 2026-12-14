@@ -194,13 +194,6 @@ func resolveScript(loader *script.Loader, o *Override, name string) (string, err
 		if strings.TrimSpace(p.Payload) != "" {
 			return p.Payload, nil
 		}
-		if p.Path != "" {
-			b, err := os.ReadFile(p.Path)
-			if err != nil {
-				return "", err
-			}
-			return string(b), nil
-		}
 		return "", fmt.Errorf("script loader not configured")
 	}
 	return loader.Load(name, p)

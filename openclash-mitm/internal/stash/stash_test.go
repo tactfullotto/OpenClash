@@ -1,6 +1,8 @@
 package stash
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -105,5 +107,38 @@ http:
 	}
 	if got := MITMHosts([]*Override{o}, nil); len(got) != 1 {
 		t.Errorf("hosts not de-duplicated: %v", got)
+	}
+}
+
+func TestResolveScriptNilLoaderRejectsPath(t *testing.T) {
+	secretFile := filepath.Join(t.TempDir(), "local.js")
+	if err := os.WriteFile(secretFile, []byte("$done({body:'from-disk'});"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := Parse("nil-loader", []byte(`
+name: nil-loader
+http:
+  script:
+    - match: ^https://api\.demo\.com/path
+      name: path-script
+      type: response
+    - match: ^https://api\.demo\.com/inline
+      name: inline-script
+      type: response
+script-providers:
+  path-script:
+    path: `+secretFile+`
+  inline-script:
+    payload: "$done({});"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, warns := Compile([]*Override{o}, nil, nil)
+	if len(e.Scripts) != 1 || e.Scripts[0].Name != "inline-script" {
+		t.Fatalf("expected only inline-script compiled, got %+v", e.Scripts)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0].Msg, "script loader not configured") {
+		t.Fatalf("expected 'script loader not configured' warning, got %v", warns)
 	}
 }
