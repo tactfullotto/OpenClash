@@ -32,6 +32,7 @@ type patched struct {
 	RuleProviders map[string]map[string]any `yaml:"rule-providers"`
 	Hosts         map[string]any            `yaml:"hosts"`
 	Sniffer       map[string]any            `yaml:"sniffer"`
+	DNS           map[string]any            `yaml:"dns"`
 	Rules         []string                  `yaml:"rules"`
 }
 
@@ -363,5 +364,67 @@ rules:
 	pRemoved, _, outRemoved := run(t, string(out2), nil, opts)
 	if pRemoved.Sniffer != nil || strings.Contains(string(outRemoved), "sniffer:") {
 		t.Fatalf("sniffer block not removed on disable:\n%s", outRemoved)
+	}
+}
+
+func TestPatchWhitelistFakeIPFilterInjectsAndRestores(t *testing.T) {
+	o, err := stash.Parse("bili", []byte(`
+http:
+  mitm:
+    - grpc.biliapi.net
+    - "*.demo.com"
+    - 10.0.0.1:443
+    - -skip.demo.com
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{EnginePort: 7899, OutPort: 7898, BlockQUIC: true}
+
+	whitelistCfg := `dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter:
+    - "+.bilibili.com"
+rules:
+  - MATCH,DIRECT
+`
+	p1, _, out1 := run(t, whitelistCfg, []*stash.Override{o}, opts)
+	filter1, ok := p1.DNS["fake-ip-filter"].([]any)
+	if !ok || len(filter1) != 3 {
+		t.Fatalf("whitelist fake-ip-filter = %v (want 3 entries)\n%s", p1.DNS["fake-ip-filter"], out1)
+	}
+	got1 := []string{filter1[0].(string), filter1[1].(string), filter1[2].(string)}
+	want1 := []string{"+.bilibili.com", "grpc.biliapi.net", "+.demo.com"}
+	if strings.Join(got1, ",") != strings.Join(want1, ",") {
+		t.Fatalf("whitelist fake-ip-filter = %v, want %v", got1, want1)
+	}
+	// Idempotent on re-patch.
+	_, _, out1b := run(t, string(out1), []*stash.Override{o}, opts)
+	if string(out1) != string(out1b) {
+		t.Fatalf("whitelist fake-ip-filter patch not idempotent:\n---1---\n%s\n---2---\n%s", out1, out1b)
+	}
+	// Cleanly restored on disable while keeping user entry.
+	pRestored, _, outRestored := run(t, string(out1), nil, opts)
+	filterR, ok := pRestored.DNS["fake-ip-filter"].([]any)
+	if !ok || len(filterR) != 1 || filterR[0].(string) != "+.bilibili.com" {
+		t.Fatalf("whitelist fake-ip-filter not restored: %v\n%s", pRestored.DNS["fake-ip-filter"], outRestored)
+	}
+
+	// Blacklist mode must NOT be touched.
+	blacklistCfg := `dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter:
+    - "*.lan"
+rules:
+  - MATCH,DIRECT
+`
+	pBlack, _, _ := run(t, blacklistCfg, []*stash.Override{o}, opts)
+	filterB, ok := pBlack.DNS["fake-ip-filter"].([]any)
+	if !ok || len(filterB) != 1 || filterB[0].(string) != "*.lan" {
+		t.Fatalf("blacklist fake-ip-filter was modified: %v", pBlack.DNS["fake-ip-filter"])
 	}
 }

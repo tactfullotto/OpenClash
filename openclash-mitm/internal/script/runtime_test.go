@@ -1,6 +1,9 @@
 package script
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"io"
 	"log/slog"
@@ -437,5 +440,146 @@ func TestScriptImmediateTimeoutRace(t *testing.T) {
 		if err == nil {
 			t.Fatalf("iter %d: expected timeout error", i)
 		}
+	}
+}
+
+func TestHTTPClientTransparentDecompressionWithAcceptEncoding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gzip":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			zw := gzip.NewWriter(w)
+			_, _ = zw.Write([]byte(`{"ok":true,"msg":"中文响应"}`))
+			_ = zw.Close()
+		case "/deflate":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "deflate")
+			zw := zlib.NewWriter(w)
+			_, _ = zw.Write([]byte(`{"ok":true,"enc":"deflate"}`))
+			_ = zw.Close()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	r := testRunner(t)
+	code := `
+$httpClient.get({url: "` + srv.URL + `/gzip", headers: {"Accept-Encoding": "gzip, br"}}, (err, resp, data) => {
+  if (err) { $done({body: "err1:" + err}); return; }
+  const j1 = JSON.parse(data);
+  $httpClient.get({url: "` + srv.URL + `/deflate", headers: {"accept-encoding": "deflate"}}, (err2, resp2, data2) => {
+    if (err2) { $done({body: "err2:" + err2}); return; }
+    const j2 = JSON.parse(data2);
+    $done({body: j1.msg + "|" + j2.enc + "|" + (resp2.headers["content-encoding"] || "none")});
+  });
+});
+`
+	res, err := r.Run(rule(t, "^https://a", "gz-http", "response", code, true), Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte("{}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(res.Body), "中文响应|deflate|none"; got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+}
+
+func TestDoneZeroCopyUint8ArraySubarrayAndEdgeCases(t *testing.T) {
+	r := testRunner(t)
+
+	// Uint8Array.subarray with non-zero byteOffset must return exact slice bytes.
+	binRule, err := rewrite.NewScriptRule("^https://a", "bin", "response", "t", true, true, 5, 0, nil, `
+const full = new Uint8Array([10, 20, 30, 40, 50, 60, 70]);
+const sub = full.subarray(2, 6);
+$done({ body: sub });
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Run(binRule, Input{
+		URL: "https://a/", Method: "POST", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte{1, 2, 3},
+	})
+	if err != nil || res.Kind != ResultMutate || !res.BodySet {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if !bytes.Equal(res.Body, []byte{30, 40, 50, 60}) {
+		t.Fatalf("subarray body = %v, want [30 40 50 60]", res.Body)
+	}
+
+	// Non-object / array primitives treated as noop.
+	for _, expr := range []string{`$done("str")`, `$done([1, 2])`, `$done(null)`, `$done({})`} {
+		res, err := r.Run(rule(t, "^https://a", "noop", "request", expr, false), Input{URL: "https://a/", Method: "GET", Headers: http.Header{}})
+		if err != nil || res.Kind != ResultNoop {
+			t.Fatalf("%s: got %+v err=%v, want ResultNoop", expr, res, err)
+		}
+	}
+
+	// Empty string body must still set BodySet=true.
+	res, err = r.Run(rule(t, "^https://a", "empty", "response", `$done({body: ""})`, true), Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte("abc"),
+	})
+	if err != nil || !res.BodySet || len(res.Body) != 0 {
+		t.Fatalf("empty body: res=%+v err=%v", res, err)
+	}
+}
+
+type levelCaptureHandler struct {
+	captureHandler
+	minLevel slog.Level
+}
+
+func (h *levelCaptureHandler) Enabled(_ context.Context, l slog.Level) bool {
+	return l >= h.minLevel
+}
+
+func TestConsoleLevelGating(t *testing.T) {
+	ch := &levelCaptureHandler{minLevel: slog.LevelWarn}
+	r, err := NewRunner(t.TempDir(), "", "test", true, slog.New(ch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := `
+console.debug("skip-debug");
+console.log("skip-info");
+console.info("skip-info2");
+console.warn("keep-warn");
+console.error("keep-error");
+$done({});
+`
+	if _, err := r.Run(rule(t, "^https://a", "lvl", "request", code, false), Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if len(ch.entries) != 2 || ch.entries[0].log != "keep-warn" || ch.entries[1].log != "keep-error" {
+		t.Fatalf("entries = %+v, want only warn and error", ch.entries)
+	}
+}
+
+func TestPrecompilePrunesStaleEntries(t *testing.T) {
+	r := testRunner(t)
+	r1 := rule(t, "^https://a", "s1", "request", `$done({url: "https://1"})`, false)
+	r2 := rule(t, "^https://b", "s2", "request", `$done({url: "https://2"})`, false)
+	r.Precompile([]*rewrite.ScriptRule{r1, r2})
+	if _, ok := r.progCache.Load(r1.Code); !ok {
+		t.Fatal("r1 not precompiled")
+	}
+	if _, ok := r.progCache.Load(r2.Code); !ok {
+		t.Fatal("r2 not precompiled")
+	}
+	r.Precompile([]*rewrite.ScriptRule{r2})
+	if _, ok := r.progCache.Load(r1.Code); ok {
+		t.Fatal("stale r1 was not pruned")
+	}
+	if _, ok := r.progCache.Load(r2.Code); !ok {
+		t.Fatal("active r2 was pruned")
 	}
 }

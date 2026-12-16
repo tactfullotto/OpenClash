@@ -62,12 +62,14 @@ type Server struct {
 	transport   *http.Transport
 	h1Transport *http.Transport
 	dialer      net.Dialer
+	serverTLS   *tls.Config
 
-	front   *http.Server
-	intercS *http.Server
-	intercL *chanListener
-	meta    sync.Map // net.Conn -> *connInfo
-	bypass  sync.Map // host -> time.Time
+	front    *http.Server
+	intercS  *http.Server
+	intercL  *chanListener
+	meta     sync.Map // net.Conn -> *connInfo
+	tlsHosts sync.Map // net.Conn -> string (fallback host when ClientHello SNI is empty)
+	bypass   sync.Map // host -> time.Time
 
 	abortMu sync.Mutex
 	aborts  map[string]*abortCount
@@ -104,12 +106,25 @@ func New(cfg Config, authority *ca.Authority, engine *rewrite.Engine, scripts *s
 	}
 	s.dialer = net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	s.engine.Store(engine)
+	s.serverTLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := hello.ServerName
+			if name == "" && hello.Conn != nil {
+				if h, ok := s.tlsHosts.Load(hello.Conn); ok {
+					name = h.(string)
+				}
+			}
+			return s.ca.CertificateFor(name)
+		},
+	}
+	clientSessionCache := tls.NewLRUClientSessionCache(512)
 	s.transport = &http.Transport{
 		DialContext:           s.dialUpstream,
 		ForceAttemptHTTP2:     true,
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify},
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify, ClientSessionCache: clientSessionCache},
 		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -117,7 +132,7 @@ func New(cfg Config, authority *ca.Authority, engine *rewrite.Engine, scripts *s
 	s.h1Transport = &http.Transport{
 		DialContext:           s.dialUpstream,
 		ForceAttemptHTTP2:     false,
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify, NextProtos: []string{"http/1.1"}},
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.SkipServerCertVerify, NextProtos: []string{"http/1.1"}, ClientSessionCache: clientSessionCache},
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   8,
@@ -264,19 +279,12 @@ func (s *Server) shouldDecrypt(info *connInfo) bool {
 }
 
 func (s *Server) decryptTLS(c *bufConn, info *connInfo) {
-	tlsConn := tls.Server(c, &tls.Config{
-		NextProtos: []string{"h2", "http/1.1"},
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := hello.ServerName
-			if name == "" {
-				name = info.host
-			}
-			return s.ca.CertificateFor(name)
-		},
-	})
+	s.tlsHosts.Store(net.Conn(c), info.host)
+	tlsConn := tls.Server(c, s.serverTLS)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := tlsConn.HandshakeContext(ctx)
 	cancel()
+	s.tlsHosts.Delete(net.Conn(c))
 	if err != nil {
 		if s.cfg.BypassTTL > 0 && s.clientRejectedCert(info.host, err) {
 			s.bypass.Store(info.host, time.Now().Add(s.cfg.BypassTTL))
@@ -381,8 +389,9 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.scripts != nil && eng.HasScripts(rewrite.PhaseRequest, origURL) {
-		outcome := s.runRequestScripts(w, r, eng, &origURL, &target)
+	if s.scripts != nil && len(reqScripts) > 0 {
+		prevURL := origURL
+		outcome := s.runRequestScripts(w, r, reqScripts, &origURL, &target)
 		switch outcome {
 		case scriptAbort:
 			w.Header().Set("Content-Length", "0")
@@ -390,6 +399,9 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 			return
 		case scriptRespond:
 			return
+		}
+		if origURL != prevURL {
+			respScripts = eng.MatchScripts(rewrite.PhaseResponse, origURL)
 		}
 	}
 
@@ -431,7 +443,7 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		s.rewriteRequestBody(r, eng, origURL)
 	}
 	rewriteRespBody := eng.HasBodyRules(rewrite.PhaseResponse, origURL)
-	runRespScripts := s.scripts != nil && eng.HasScripts(rewrite.PhaseResponse, origURL)
+	runRespScripts := s.scripts != nil && len(respScripts) > 0
 	needRespBody := rewriteRespBody || runRespScripts
 
 	isUpgrade := isUpgradeRequest(r)
@@ -445,6 +457,11 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		outHost = h
 	}
 
+	flushInterval := time.Duration(-1)
+	if needRespBody {
+		flushInterval = 0
+	}
+
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL = targetURL
@@ -456,7 +473,8 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		Transport:     transport,
-		FlushInterval: 50 * time.Millisecond,
+		BufferPool:    globalBufferPool,
+		FlushInterval: flushInterval,
 		ModifyResponse: func(resp *http.Response) error {
 			if applied := eng.ApplyHeaders(rewrite.PhaseResponse, origURL, resp.Header); len(applied) > 0 {
 				s.log.Info("header-rewrite", "phase", "response", "url", origURL, "rules", len(applied))
@@ -469,7 +487,7 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 				s.rewriteResponseBody(resp, eng, origURL)
 			}
 			if runRespScripts {
-				if aborted := s.runResponseScripts(resp, r, eng, origURL); aborted {
+				if aborted := s.runResponseScripts(resp, r, respScripts, origURL); aborted {
 					resp.Body = io.NopCloser(bytes.NewReader(nil))
 					resp.StatusCode = http.StatusForbidden
 					resp.ContentLength = 0
@@ -501,8 +519,7 @@ const (
 	scriptRespond
 )
 
-func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *rewrite.Engine, origURL, target *string) scriptOutcome {
-	rules := eng.MatchScripts(rewrite.PhaseRequest, *origURL)
+func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, rules []*rewrite.ScriptRule, origURL, target *string) scriptOutcome {
 	if len(rules) == 0 {
 		return scriptContinue
 	}
@@ -611,8 +628,7 @@ func (s *Server) runRequestScripts(w http.ResponseWriter, r *http.Request, eng *
 	return scriptContinue
 }
 
-func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, eng *rewrite.Engine, url string) (aborted bool) {
-	rules := eng.MatchScripts(rewrite.PhaseResponse, url)
+func (s *Server) runResponseScripts(resp *http.Response, req *http.Request, rules []*rewrite.ScriptRule, url string) (aborted bool) {
 	if len(rules) == 0 {
 		return false
 	}

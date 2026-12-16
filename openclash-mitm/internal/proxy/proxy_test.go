@@ -1189,3 +1189,46 @@ script-providers:
 		t.Errorf("trailer Grpc-Status = %q, want 0 (headers=%v trailers=%v)", got, resp.Header, resp.Trailer)
 	}
 }
+
+func TestMITMTLSSessionResumption(t *testing.T) {
+	e := setup(t, testOverride)
+	pool := x509.NewCertPool()
+	pool.AddCert(e.authorit.Cert)
+	proxyURL, _ := url.Parse("http://" + e.proxyAddr)
+	cache := tls.NewLRUClientSessionCache(16)
+
+	doOnce := func() bool {
+		tr := &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			TLSClientConfig:   &tls.Config{RootCAs: pool, ClientSessionCache: cache},
+			ForceAttemptHTTP2: true,
+			DisableKeepAlives: true,
+		}
+		defer tr.CloseIdleConnections()
+		c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+		resp, err := c.Get("https://api.mitm.test/path")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.TLS == nil {
+			t.Fatal("missing TLS state")
+		}
+		return resp.TLS.DidResume
+	}
+
+	if resumed := doOnce(); resumed {
+		t.Fatalf("first connection unexpectedly resumed")
+	}
+	// TLS 1.3 delivers NewSessionTicket asynchronously right after the handshake;
+	// retry briefly so the test is not sensitive to scheduling.
+	resumed := false
+	for i := 0; i < 5 && !resumed; i++ {
+		time.Sleep(15 * time.Millisecond)
+		resumed = doOnce()
+	}
+	if !resumed {
+		t.Fatalf("second connection to MITM server did not resume TLS session")
+	}
+}

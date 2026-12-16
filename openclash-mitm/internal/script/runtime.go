@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,14 @@ import (
 	"github.com/dop251/goja_nodejs/eventloop"
 
 	"github.com/vernesong/OpenClash/openclash-mitm/internal/rewrite"
+)
+
+var (
+	byteSliceType   = reflect.TypeOf([]byte(nil))
+	arrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
+	proxyType       = reflect.TypeOf(goja.Proxy{})
+	proxyPtrType    = reflect.TypeOf((*goja.Proxy)(nil))
+	stringType      = reflect.TypeOf("")
 )
 
 const maxConcurrentScripts = 16
@@ -116,6 +125,32 @@ func (r *Runner) compileProgram(name, code string) (*goja.Program, error) {
 	}
 	r.progCache.Store(code, prog)
 	return prog, nil
+}
+
+// Precompile compiles all unique script programs in rules ahead of live traffic
+// and evicts cached programs no longer referenced after a reload.
+func (r *Runner) Precompile(rules []*rewrite.ScriptRule) {
+	if r == nil {
+		return
+	}
+	keep := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		if rule == nil || rule.Code == "" {
+			continue
+		}
+		keep[rule.Code] = struct{}{}
+		if _, err := r.compileProgram(rule.Name, rule.Code); err != nil && r.Log != nil {
+			r.Log.Warn("script precompile failed", "name", rule.Name, "err", err)
+		}
+	}
+	r.progCache.Range(func(k, _ any) bool {
+		if code, ok := k.(string); ok {
+			if _, alive := keep[code]; !alive {
+				r.progCache.Delete(k)
+			}
+		}
+		return true
+	})
 }
 
 // Run executes rule against in and returns the $done result.
@@ -341,21 +376,24 @@ func (r *Runner) install(ctx context.Context, vm *goja.Runtime, loop *eventloop.
 	_ = vm.Set("$notification", notify)
 
 	console := vm.NewObject()
-	logFn := func(emit func(string, ...any)) func(goja.FunctionCall) goja.Value {
+	logFn := func(level slog.Level) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
+			if !r.Log.Enabled(ctx, level) {
+				return goja.Undefined()
+			}
 			parts := make([]string, 0, len(call.Arguments))
 			for _, a := range call.Arguments {
 				parts = append(parts, stringifyJS(a))
 			}
-			emit("script", "name", rule.Name, "log", strings.Join(parts, " "))
+			r.Log.Log(ctx, level, "script", "name", rule.Name, "log", strings.Join(parts, " "))
 			return goja.Undefined()
 		}
 	}
-	_ = console.Set("log", logFn(r.Log.Info))
-	_ = console.Set("info", logFn(r.Log.Info))
-	_ = console.Set("warn", logFn(r.Log.Warn))
-	_ = console.Set("error", logFn(r.Log.Error))
-	_ = console.Set("debug", logFn(r.Log.Debug))
+	_ = console.Set("log", logFn(slog.LevelInfo))
+	_ = console.Set("info", logFn(slog.LevelInfo))
+	_ = console.Set("warn", logFn(slog.LevelWarn))
+	_ = console.Set("error", logFn(slog.LevelError))
+	_ = console.Set("debug", logFn(slog.LevelDebug))
 	_ = vm.Set("console", console)
 
 	httpObj := vm.NewObject()
@@ -416,6 +454,82 @@ func (r *Runner) bindHTTP(ctx context.Context, vm *goja.Runtime, loop *eventloop
 	return goja.Undefined()
 }
 
+func unwrapJSObject(v goja.Value) (*goja.Object, bool) {
+	for v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+		et := v.ExportType()
+		if et == proxyType || et == proxyPtrType {
+			switch p := v.Export().(type) {
+			case goja.Proxy:
+				v = p.Target()
+				continue
+			case *goja.Proxy:
+				if p == nil {
+					return nil, false
+				}
+				v = p.Target()
+				continue
+			}
+		}
+		obj, ok := v.(*goja.Object)
+		return obj, ok
+	}
+	return nil, false
+}
+
+func extractJSBytesView(v goja.Value) ([]byte, bool) {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil, false
+	}
+	switch v.ExportType() {
+	case arrayBufferType:
+		if ab, ok := v.Export().(goja.ArrayBuffer); ok {
+			return ab.Bytes(), true
+		}
+	case byteSliceType:
+		if b, ok := v.Export().([]byte); ok {
+			return b, true
+		}
+	}
+	obj, ok := unwrapJSObject(v)
+	if !ok {
+		return nil, false
+	}
+	bufVal := obj.Get("buffer")
+	if bufVal == nil || goja.IsUndefined(bufVal) || goja.IsNull(bufVal) {
+		return nil, false
+	}
+	if bufVal.ExportType() != arrayBufferType {
+		return nil, false
+	}
+	ab, ok := bufVal.Export().(goja.ArrayBuffer)
+	if !ok {
+		return nil, false
+	}
+	raw := ab.Bytes()
+	off := 0
+	ln := len(raw)
+	if ov := obj.Get("byteOffset"); ov != nil && !goja.IsUndefined(ov) && !goja.IsNull(ov) {
+		off = int(ov.ToInteger())
+	}
+	if lv := obj.Get("byteLength"); lv != nil && !goja.IsUndefined(lv) && !goja.IsNull(lv) {
+		ln = int(lv.ToInteger())
+	}
+	if off < 0 || ln < 0 || off+ln > len(raw) {
+		return nil, false
+	}
+	return raw[off : off+ln], true
+}
+
+func valueToBody(vm *goja.Runtime, v goja.Value, binaryPrefer bool) []byte {
+	if view, ok := extractJSBytesView(v); ok {
+		return append([]byte(nil), view...)
+	}
+	if v.ExportType() == stringType {
+		return []byte(v.String())
+	}
+	return anyToBody(vm, unwrapProxy(v.Export()), binaryPrefer)
+}
+
 func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCall) Result {
 	if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) {
 		return Result{Kind: ResultAbort}
@@ -423,40 +537,45 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 	if goja.IsNull(call.Arguments[0]) {
 		return Result{Kind: ResultNoop}
 	}
-	exp := unwrapProxy(call.Arguments[0].Export())
-	m, ok := exp.(map[string]any)
-	if !ok {
+	obj, ok := unwrapJSObject(call.Arguments[0])
+	if !ok || obj.ClassName() != "Object" {
 		// $done(non-object) treated as noop
 		return Result{Kind: ResultNoop}
 	}
-	if len(m) == 0 {
+	if len(obj.Keys()) == 0 {
 		return Result{Kind: ResultNoop}
 	}
 	res := Result{Kind: ResultMutate}
-	if u, ok := m["url"].(string); ok {
-		res.URL = u
+	if uv := obj.Get("url"); uv != nil && !goja.IsUndefined(uv) && !goja.IsNull(uv) {
+		if uv.ExportType() == stringType {
+			res.URL = uv.String()
+		}
 	}
-	if st, ok := asInt(m["status"]); ok {
-		res.Status = st
+	if sv := obj.Get("status"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
+		if st, ok := asInt(sv.Export()); ok {
+			res.Status = st
+		}
 	}
-	if h, ok := m["headers"]; ok {
-		res.Headers = anyToHeader(h)
+	if hv := obj.Get("headers"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
+		res.Headers = anyToHeader(hv.Export())
 	}
-	if b, ok := m["body"]; ok {
-		res.Body = anyToBody(vm, b, rule.BinaryMode)
+	if bv := obj.Get("body"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
+		res.Body = valueToBody(vm, bv, rule.BinaryMode)
 		res.BodySet = true
 	}
-	if raw, ok := m["response"]; ok {
-		if rm, ok := unwrapProxy(raw).(map[string]any); ok {
+	if rv := obj.Get("response"); rv != nil && !goja.IsUndefined(rv) && !goja.IsNull(rv) {
+		if robj, ok := unwrapJSObject(rv); ok && robj.ClassName() == "Object" {
 			dr := &DoneResponse{Status: http.StatusOK, Headers: make(http.Header)}
-			if st, ok := asInt(rm["status"]); ok {
-				dr.Status = st
+			if sv := robj.Get("status"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
+				if st, ok := asInt(sv.Export()); ok {
+					dr.Status = st
+				}
 			}
-			if h, ok := rm["headers"]; ok {
-				dr.Headers = anyToHeader(h)
+			if hv := robj.Get("headers"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
+				dr.Headers = anyToHeader(hv.Export())
 			}
-			if b, ok := rm["body"]; ok {
-				dr.Body = anyToBody(vm, b, rule.BinaryMode)
+			if bv := robj.Get("body"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
+				dr.Body = valueToBody(vm, bv, rule.BinaryMode)
 			}
 			res.Response = dr
 		}
@@ -519,25 +638,16 @@ func bodyToJS(vm *goja.Runtime, body []byte, binary bool) goja.Value {
 }
 
 func bytesToUint8Array(vm *goja.Runtime, b []byte) goja.Value {
-	if b == nil {
-		b = []byte{}
-	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
 	ctor, ok := goja.AssertConstructor(vm.Get("Uint8Array"))
 	if !ok {
-		return vm.ToValue(b)
+		return vm.ToValue(cp)
 	}
-	arr, err := ctor(nil, vm.ToValue(len(b)))
+	ab := vm.NewArrayBuffer(cp)
+	arr, err := ctor(nil, vm.ToValue(ab))
 	if err != nil || arr == nil {
-		return vm.ToValue(b)
-	}
-	if bufVal := arr.Get("buffer"); bufVal != nil && !goja.IsUndefined(bufVal) {
-		if ab, ok := bufVal.Export().(goja.ArrayBuffer); ok {
-			copy(ab.Bytes(), b)
-			return arr
-		}
-	}
-	for i, v := range b {
-		_ = arr.Set(fmt.Sprintf("%d", i), int(v))
+		return vm.ToValue(cp)
 	}
 	return arr
 }
@@ -655,6 +765,42 @@ func asInt(v any) (int, bool) {
 	}
 }
 
+func encodeIntoUTF8(src string, dest []byte) (written, read int) {
+	for _, r := range src {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			r = utf8.RuneError
+			rl = utf8.RuneLen(r)
+		}
+		if written+rl > len(dest) {
+			break
+		}
+		utf8.EncodeRune(dest[written:], r)
+		written += rl
+		if r > 0xFFFF {
+			read += 2
+		} else {
+			read++
+		}
+	}
+	return written, read
+}
+
+func decodeLossyUTF8(b []byte) string {
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size == 1 {
+			sb.WriteRune('\uFFFD')
+		} else {
+			sb.WriteRune(r)
+		}
+		b = b[size:]
+	}
+	return sb.String()
+}
+
 func installPolyfills(vm *goja.Runtime) {
 	_ = vm.Set("atob", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) == 0 {
@@ -671,6 +817,72 @@ func installPolyfills(vm *goja.Runtime) {
 			return vm.ToValue("")
 		}
 		return vm.ToValue(base64.StdEncoding.EncodeToString([]byte(call.Arguments[0].String())))
+	})
+	_ = vm.Set("TextEncoder", func(call goja.ConstructorCall) *goja.Object {
+		_ = call.This.Set("encoding", "utf-8")
+		_ = call.This.Set("encode", func(fc goja.FunctionCall) goja.Value {
+			if len(fc.Arguments) == 0 || goja.IsUndefined(fc.Arguments[0]) {
+				return bytesToUint8Array(vm, nil)
+			}
+			return bytesToUint8Array(vm, []byte(fc.Arguments[0].String()))
+		})
+		_ = call.This.Set("encodeInto", func(fc goja.FunctionCall) goja.Value {
+			src := ""
+			if len(fc.Arguments) > 0 && !goja.IsUndefined(fc.Arguments[0]) {
+				src = fc.Arguments[0].String()
+			}
+			var dest []byte
+			if len(fc.Arguments) > 1 {
+				dest, _ = extractJSBytesView(fc.Arguments[1])
+			}
+			written, read := encodeIntoUTF8(src, dest)
+			res := vm.NewObject()
+			_ = res.Set("read", read)
+			_ = res.Set("written", written)
+			return res
+		})
+		return nil
+	})
+	_ = vm.Set("TextDecoder", func(call goja.ConstructorCall) *goja.Object {
+		label := "utf-8"
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			label = strings.ToLower(strings.TrimSpace(call.Arguments[0].String()))
+		}
+		fatal := false
+		ignoreBOM := false
+		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
+			if opts, ok := unwrapJSObject(call.Arguments[1]); ok {
+				if fv := opts.Get("fatal"); fv != nil && !goja.IsUndefined(fv) {
+					fatal = fv.ToBoolean()
+				}
+				if bv := opts.Get("ignoreBOM"); bv != nil && !goja.IsUndefined(bv) {
+					ignoreBOM = bv.ToBoolean()
+				}
+			}
+		}
+		_ = call.This.Set("encoding", label)
+		_ = call.This.Set("fatal", fatal)
+		_ = call.This.Set("ignoreBOM", ignoreBOM)
+		_ = call.This.Set("decode", func(fc goja.FunctionCall) goja.Value {
+			if len(fc.Arguments) == 0 || goja.IsUndefined(fc.Arguments[0]) || goja.IsNull(fc.Arguments[0]) {
+				return vm.ToValue("")
+			}
+			b, ok := extractJSBytesView(fc.Arguments[0])
+			if !ok {
+				b = anyToBody(vm, unwrapProxy(fc.Arguments[0].Export()), true)
+			}
+			if !ignoreBOM && len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+				b = b[3:]
+			}
+			if utf8.Valid(b) {
+				return vm.ToValue(string(b))
+			}
+			if fatal {
+				panic(vm.NewTypeError("TextDecoder: invalid UTF-8"))
+			}
+			return vm.ToValue(decodeLossyUTF8(b))
+		})
+		return nil
 	})
 
 	_, _ = vm.RunProgram(polyfillProg)
@@ -717,33 +929,6 @@ const polyfillJS = `
       }
     });
   };
-  if (typeof g.TextEncoder === 'undefined') {
-    g.TextEncoder = function TextEncoder() {};
-    g.TextEncoder.prototype.encode = function(str) {
-      str = String(str || '');
-      var utf8 = unescape(encodeURIComponent(str));
-      var arr = new Uint8Array(utf8.length);
-      for (var i = 0; i < utf8.length; i++) arr[i] = utf8.charCodeAt(i);
-      return arr;
-    };
-  }
-  if (typeof g.TextDecoder === 'undefined') {
-    g.TextDecoder = function TextDecoder(label, options) {
-      this.label = label || 'utf-8';
-      this.fatal = !!(options && options.fatal);
-    };
-    g.TextDecoder.prototype.decode = function(input) {
-      if (input == null) return '';
-      var bytes;
-      if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
-      else if (ArrayBuffer.isView && ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      else if (input instanceof Uint8Array) bytes = input;
-      else bytes = new Uint8Array(input);
-      var str = '';
-      for (var i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
-      try { return decodeURIComponent(escape(str)); } catch (e) { return str; }
-    };
-  }
   if (typeof g.URLSearchParams === 'undefined') {
     g.URLSearchParams = function URLSearchParams(init) {
       this._list = [];

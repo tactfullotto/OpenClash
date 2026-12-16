@@ -126,6 +126,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 		r.Content = kept
 	}
 	cleanSniffer(root)
+	cleanWhitelistFakeIP(root)
 
 	policies := map[string]bool{ProxyName: true}
 	for k := range builtinPolicies {
@@ -190,6 +191,7 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 		// the real origin after decryption.
 		injectDNSHosts(root, stash.ForceHTTPEngineHosts(overrides))
 		ensureSniffer(root, opts.BlockQUIC)
+		ensureWhitelistFakeIP(root, hostList)
 
 		hosts := anyOf(hostExprs)
 		if opts.BlockQUIC {
@@ -605,6 +607,69 @@ func setSnifferBool(sniffer *yaml.Node, key string) {
 	k.LineComment = markerComment
 	v := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}
 	sniffer.Content = append(sniffer.Content, k, v)
+}
+
+// cleanWhitelistFakeIP removes fake-ip-filter entries injected by Patch.
+func cleanWhitelistFakeIP(root *yaml.Node) {
+	dns := get(root, "dns")
+	if dns == nil || dns.Kind != yaml.MappingNode {
+		return
+	}
+	filter := get(dns, "fake-ip-filter")
+	if filter == nil || filter.Kind != yaml.SequenceNode {
+		return
+	}
+	kept := filter.Content[:0]
+	for _, item := range filter.Content {
+		if hasMarker(item) {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	filter.Content = kept
+}
+
+// ensureWhitelistFakeIP adds MITM hostnames to dns.fake-ip-filter when Mihomo
+// runs in fake-ip whitelist mode, so decrypted domains always receive Fake-IPs
+// instead of falling back to real CDN IPs.
+func ensureWhitelistFakeIP(root *yaml.Node, hostList []string) {
+	if len(hostList) == 0 {
+		return
+	}
+	dns := get(root, "dns")
+	if dns == nil || dns.Kind != yaml.MappingNode {
+		return
+	}
+	em := get(dns, "enhanced-mode")
+	fm := get(dns, "fake-ip-filter-mode")
+	if em == nil || !strings.EqualFold(strings.TrimSpace(em.Value), "fake-ip") {
+		return
+	}
+	if fm == nil || !strings.EqualFold(strings.TrimSpace(fm.Value), "whitelist") {
+		return
+	}
+	filter := seqOf(dns, "fake-ip-filter")
+	seen := make(map[string]bool, len(filter.Content))
+	for _, item := range filter.Content {
+		seen[strings.ToLower(strings.TrimSpace(item.Value))] = true
+	}
+	for _, raw := range hostList {
+		key := clashHostKey(raw)
+		if key == "" {
+			continue
+		}
+		if net.ParseIP(strings.Trim(key, "[]")) != nil {
+			continue
+		}
+		lk := strings.ToLower(key)
+		if seen[lk] {
+			continue
+		}
+		seen[lk] = true
+		n := scalar(key)
+		n.LineComment = markerComment
+		filter.Content = append(filter.Content, n)
+	}
 }
 
 func hasMarker(n *yaml.Node) bool {

@@ -62,13 +62,43 @@ func (l *chanListener) Close() error {
 
 func (l *chanListener) Addr() net.Addr { return l.addr }
 
+// copyBufPool implements httputil.BufferPool with reusable 32 KiB buffers.
+type copyBufPool struct {
+	pool sync.Pool
+}
+
+const copyBufSize = 32 * 1024
+
+var globalBufferPool = &copyBufPool{
+	pool: sync.Pool{
+		New: func() any {
+			b := make([]byte, copyBufSize)
+			return &b
+		},
+	},
+}
+
+func (p *copyBufPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *copyBufPool) Put(b []byte) {
+	if cap(b) < copyBufSize {
+		return
+	}
+	b = b[:copyBufSize]
+	p.pool.Put(&b)
+}
+
 // pipe copies data in both directions until either side is done.
 func pipe(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	cp := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, err := io.Copy(dst, src)
+		buf := globalBufferPool.Get()
+		defer globalBufferPool.Put(buf)
+		_, err := io.CopyBuffer(dst, src, buf)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil {
 			_ = cw.CloseWrite()
 		} else {

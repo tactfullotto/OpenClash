@@ -2,6 +2,9 @@ package script
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -28,15 +31,16 @@ func newHTTPClient(upstream string, skipVerify bool) *HTTPClient {
 	dialer := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport := &http.Transport{
 		Proxy:               hc.proxy,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: skipVerify},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: skipVerify, ClientSessionCache: tls.NewLRUClientSessionCache(256)},
 		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		IdleConnTimeout:     30 * time.Second,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 		DialContext:         dialer,
 	}
 	insecureTransport := transport.Clone()
-	insecureTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	insecureTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, ClientSessionCache: tls.NewLRUClientSessionCache(256)}
 
 	hc.transport = transport
 	hc.insecureTransport = insecureTransport
@@ -99,7 +103,7 @@ func (h *HTTPClient) do(parentCtx context.Context, method string, opts any) (res
 		return nil, err.Error()
 	}
 	for k, v := range req.Headers {
-		if strings.EqualFold(k, "X-Stash-Selected-Proxy") {
+		if strings.EqualFold(k, "X-Stash-Selected-Proxy") || strings.EqualFold(k, "Accept-Encoding") {
 			continue
 		}
 		httpReq.Header.Set(k, v)
@@ -129,8 +133,18 @@ func (h *HTTPClient) do(parentCtx context.Context, method string, opts any) (res
 	if err != nil {
 		return nil, err.Error()
 	}
+	decompressed := false
+	if ce := httpResp.Header.Get("Content-Encoding"); ce != "" {
+		if dec, ok := decodeHTTPClientBody(b, ce, 8<<20); ok {
+			b = dec
+			decompressed = true
+		}
+	}
 	headers := map[string]string{}
 	for k, vs := range httpResp.Header {
+		if decompressed && strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
 		if len(vs) > 0 {
 			headers[k] = strings.Join(vs, ", ")
 		}
@@ -227,5 +241,38 @@ func asFloat(v any) (float64, bool) {
 		return f, err == nil
 	default:
 		return 0, false
+	}
+}
+
+func decodeHTTPClientBody(body []byte, encoding string, limit int64) ([]byte, bool) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip", "x-gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, false
+		}
+		defer zr.Close()
+		out, err := io.ReadAll(io.LimitReader(zr, limit+1))
+		if err != nil || int64(len(out)) > limit {
+			return nil, false
+		}
+		return out, true
+	case "deflate":
+		if zr, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
+			out, rerr := io.ReadAll(io.LimitReader(zr, limit+1))
+			_ = zr.Close()
+			if rerr == nil && int64(len(out)) <= limit {
+				return out, true
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(body))
+		defer fr.Close()
+		out, err := io.ReadAll(io.LimitReader(fr, limit+1))
+		if err != nil || int64(len(out)) > limit {
+			return nil, false
+		}
+		return out, true
+	default:
+		return nil, false
 	}
 }

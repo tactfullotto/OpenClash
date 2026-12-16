@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -58,7 +59,7 @@ func (a URLAction) IsReject() bool { return strings.HasPrefix(string(a), "reject
 type URLRule struct {
 	Raw         string
 	Source      string
-	pattern     *regexp2.Regexp
+	pattern     urlMatcher
 	Replacement string
 	Action      URLAction
 }
@@ -77,7 +78,7 @@ const (
 type HeaderRule struct {
 	Raw     string
 	Source  string
-	pattern *regexp2.Regexp
+	pattern urlMatcher
 	Phase   Phase
 	Op      HeaderOp
 	Name    string
@@ -102,11 +103,52 @@ type replacePair struct {
 type BodyRule struct {
 	Raw     string
 	Source  string
-	pattern *regexp2.Regexp
+	pattern urlMatcher
 	Phase   Phase
 	Op      BodyOp
 	pairs   []replacePair
 	jq      *gojq.Code
+}
+
+type urlMatcher struct {
+	re2 *regexp.Regexp
+	re  *regexp2.Regexp
+}
+
+func hasNonRE2Escape(expr string) bool {
+	for i := 0; i+1 < len(expr); i++ {
+		if expr[i] != '\\' {
+			continue
+		}
+		switch expr[i+1] {
+		case 'u', 'p', 'P', 'c', 'k':
+			return true
+		case '\\':
+			i++
+		}
+	}
+	return false
+}
+
+func compileMatcher(expr string) (urlMatcher, error) {
+	re, err := compileRegex(expr)
+	if err != nil {
+		return urlMatcher{}, err
+	}
+	m := urlMatcher{re: re}
+	if !hasNonRE2Escape(expr) {
+		if re2, err := regexp.Compile(expr); err == nil {
+			m.re2 = re2
+		}
+	}
+	return m, nil
+}
+
+func (m urlMatcher) match(s string) bool {
+	if m.re2 != nil {
+		return m.re2.MatchString(s)
+	}
+	return matches(m.re, s)
 }
 
 func compileRegex(expr string) (*regexp2.Regexp, error) {
@@ -145,7 +187,7 @@ func ParseURLRewrite(line, source string) (*URLRule, error) {
 	if !act.IsReject() && (replacement == "" || replacement == "-") {
 		return nil, fmt.Errorf("url-rewrite action %s needs a replacement URL", act)
 	}
-	re, err := compileRegex(pattern)
+	re, err := compileMatcher(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
 	}
@@ -184,7 +226,7 @@ func ParseHeaderRewrite(line, source string) (*HeaderRule, error) {
 	default:
 		return nil, fmt.Errorf("unsupported header-rewrite type %q", tok[1])
 	}
-	if rule.pattern, err = compileRegex(tok[0]); err != nil {
+	if rule.pattern, err = compileMatcher(tok[0]); err != nil {
 		return nil, fmt.Errorf("invalid regex %q: %w", tok[0], err)
 	}
 	return rule, nil
@@ -229,7 +271,7 @@ func ParseBodyRewrite(line, source string) (*BodyRule, error) {
 	default:
 		return nil, fmt.Errorf("unsupported body-rewrite type %q", tok[1])
 	}
-	if rule.pattern, err = compileRegex(tok[0]); err != nil {
+	if rule.pattern, err = compileMatcher(tok[0]); err != nil {
 		return nil, fmt.Errorf("invalid regex %q: %w", tok[0], err)
 	}
 	return rule, nil
@@ -250,7 +292,7 @@ func splitPhaseOp(s string) (Phase, string, error) {
 
 // Rewrite applies the url-rewrite rule to url.
 func (r *URLRule) Rewrite(url string) string {
-	out, err := r.pattern.Replace(url, r.Replacement, -1, 1)
+	out, err := r.pattern.re.Replace(url, r.Replacement, -1, 1)
 	if err != nil {
 		return url
 	}
@@ -262,7 +304,7 @@ type ScriptRule struct {
 	Source      string // override display name
 	Name        string
 	Phase       Phase
-	pattern     *regexp2.Regexp
+	pattern     urlMatcher
 	RequireBody bool
 	BinaryMode  bool
 	Timeout     time.Duration
@@ -272,13 +314,13 @@ type ScriptRule struct {
 }
 
 // Match reports whether the script applies to url.
-func (r *ScriptRule) Match(url string) bool { return matches(r.pattern, url) }
+func (r *ScriptRule) Match(url string) bool { return r.pattern.match(url) }
 
 // MockRule is a compiled http.mock entry that answers matching requests locally.
 type MockRule struct {
 	Source     string
 	MatchRaw   string
-	pattern    *regexp2.Regexp
+	pattern    urlMatcher
 	StatusCode int
 	Headers    http.Header
 	Body       []byte
@@ -286,7 +328,7 @@ type MockRule struct {
 
 // NewMockRule compiles an http.mock entry.
 func NewMockRule(source, match string, statusCode int, headers map[string]string, body []byte) (*MockRule, error) {
-	re, err := compileRegex(match)
+	re, err := compileMatcher(match)
 	if err != nil {
 		return nil, fmt.Errorf("invalid mock match %q: %w", match, err)
 	}
@@ -320,7 +362,7 @@ type Engine struct {
 // MatchMock returns the first http.mock rule matching url.
 func (e *Engine) MatchMock(url string) *MockRule {
 	for _, r := range e.Mocks {
-		if matches(r.pattern, url) {
+		if r.pattern.match(url) {
 			return r
 		}
 	}
@@ -354,7 +396,7 @@ func NewScriptRule(match, name, typ, source string, requireBody, binaryMode bool
 	default:
 		return nil, fmt.Errorf("unsupported script type %q", typ)
 	}
-	re, err := compileRegex(match)
+	re, err := compileMatcher(match)
 	if err != nil {
 		return nil, fmt.Errorf("invalid script match %q: %w", match, err)
 	}
@@ -376,7 +418,7 @@ func NewScriptRule(match, name, typ, source string, requireBody, binaryMode bool
 // MatchURL returns the first url-rewrite rule matching url.
 func (e *Engine) MatchURL(url string) *URLRule {
 	for _, r := range e.URL {
-		if matches(r.pattern, url) {
+		if r.pattern.match(url) {
 			return r
 		}
 	}
@@ -388,7 +430,7 @@ func (e *Engine) MatchURL(url string) *URLRule {
 func (e *Engine) ApplyHeaders(phase Phase, url string, h http.Header) []string {
 	var applied []string
 	for _, r := range e.Header {
-		if r.Phase != phase || !matches(r.pattern, url) {
+		if r.Phase != phase || !r.pattern.match(url) {
 			continue
 		}
 		switch r.Op {
@@ -420,7 +462,7 @@ func (e *Engine) ApplyHeaders(phase Phase, url string, h http.Header) []string {
 // HasBodyRules reports whether any body rule of the phase matches url.
 func (e *Engine) HasBodyRules(phase Phase, url string) bool {
 	for _, r := range e.Body {
-		if r.Phase == phase && matches(r.pattern, url) {
+		if r.Phase == phase && r.pattern.match(url) {
 			return true
 		}
 	}
@@ -432,7 +474,7 @@ func (e *Engine) HasBodyRules(phase Phase, url string) bool {
 func (e *Engine) ApplyBody(phase Phase, url string, body []byte) (out []byte, applied []string, errs []error) {
 	out = body
 	for _, r := range e.Body {
-		if r.Phase != phase || !matches(r.pattern, url) {
+		if r.Phase != phase || !r.pattern.match(url) {
 			continue
 		}
 		next, err := r.apply(out)

@@ -276,6 +276,7 @@ func cmdRun(args []string) error {
 		for _, w := range warns {
 			log.Warn("override", "warning", w.String())
 		}
+		runner.Precompile(engine.Scripts)
 		log.Info("rules loaded", "overrides", len(overrides), "url-rewrite", len(engine.URL),
 			"header-rewrite", len(engine.Header), "body-rewrite", len(engine.Body), "mock", len(engine.Mocks), "script", len(engine.Scripts))
 		return engine, warns
