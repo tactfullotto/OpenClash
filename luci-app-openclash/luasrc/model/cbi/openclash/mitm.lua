@@ -52,8 +52,8 @@ o.value = (status.version and status.version ~= "") and
 	(font_red..bold_on..translate("Not Installed")..bold_off..font_off)
 
 o = s:taboption("settings", Value, "mitm_engine_url", translate("Engine Download URL"))
-o.placeholder = "https://raw.githubusercontent.com/tactfullotto/OpenClash/core/master/mitm/openclash-mitm-{arch}.tar.gz"
-o.description = translate("Leave Empty To Use The Official Core Branch, {arch} Is Replaced With The Core Compiled Version Of Plugin Settings")
+o.placeholder = "https://github.com/tactfullotto/OpenClash/releases/latest/download/openclash-mitm-{arch}.tar.gz"
+o.description = translate("Leave Empty To Use The Latest GitHub Release, {arch} Is Replaced With The Core Compiled Version Of Plugin Settings")
 
 o = s:taboption("settings", Button, "_mitm_core_download", translate("Download Engine"))
 o.inputtitle = translate("Check And Update")

@@ -509,22 +509,26 @@ cmd_clean() {
 }
 
 cmd_core_download() {
-   local cpu branch cdn url tmp="/tmp/openclash_mitm.tar.gz"
+   local cpu arch cdn url base tmp="/tmp/openclash_mitm.tar.gz"
    cpu=$(uci_get_config "core_version" || echo 0)
    if [ "$cpu" = "0" ]; then
       LOG_ERROR "Please Select The Core Compiled Version In Plugin Settings First"
       return 1
    fi
-   branch=$(uci_get_config "release_branch" || echo master)
+   case "$cpu" in
+      linux-amd64-v1|linux-amd64-v2|linux-amd64-compatible) arch="linux-amd64-compatible" ;;
+      linux-amd64-v3|linux-amd64) arch="linux-amd64" ;;
+      *) arch="$cpu" ;;
+   esac
    cdn=$(uci_get_config "github_address_mod" || echo 0)
    url="${2:-$(uci_get_config "mitm_engine_url")}"
-   url="${url//\{arch\}/$cpu}"
+   url="${url//\{arch\}/$arch}"
    if [ -z "$url" ]; then
+      base="https://github.com/tactfullotto/OpenClash/releases/latest/download/openclash-mitm-${arch}.tar.gz"
       case "$cdn" in
-         0|*raw.githubusercontent.com*) url="https://raw.githubusercontent.com/tactfullotto/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
-         https://cdn.jsdelivr.net/|https://fastly.jsdelivr.net/|https://testingcf.jsdelivr.net/)
-            url="${cdn}gh/tactfullotto/OpenClash@core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
-         *) url="${cdn}https://raw.githubusercontent.com/tactfullotto/OpenClash/core/${branch}/mitm/openclash-mitm-${cpu}.tar.gz" ;;
+         0|*raw.githubusercontent.com*|https://cdn.jsdelivr.net/|https://fastly.jsdelivr.net/|https://testingcf.jsdelivr.net/)
+            url="$base" ;;
+         *) url="${cdn}${base}" ;;
       esac
    fi
    LOG_TIP "MITM Engine Downloading..."
