@@ -428,3 +428,52 @@ rules:
 		t.Fatalf("blacklist fake-ip-filter was modified: %v", pBlack.DNS["fake-ip-filter"])
 	}
 }
+
+func TestPatchStash37ArgsParamsAndRealForceHTTPEngine(t *testing.T) {
+	o, err := stash.Parse("cainiao", []byte(`
+name: CaiNiao
+arguments-version: 1
+arguments:
+  ad_sdk_policy:
+    type: select
+    default: REJECT-DROP
+rules:
+  - 'DOMAIN,adashx.m.taobao.com,${args.ad_sdk_policy},pre-matching'
+  - 'DOMAIN-SUFFIX,gdt.qq.com,${args.ad_sdk_policy},no-track'
+  - 'AND,((DOMAIN-SUFFIX,cainiao.com),(PROTOCOL,QUIC)),REJECT,no-track'
+  - 'AND,((NOT,((DOMAIN-REGEX,.))),(IP-CIDR,203.119.204.170/32,no-resolve)),REJECT,no-track'
+http:
+  force-http-engine:
+    - 'amdc.m.taobao.com:80'
+    - '119.29.29.98:80'
+  mitm:
+    - 'netflow-mtop.cainiao.com'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, res, out := run(t, baseConfig, []*stash.Override{o}, Options{
+		EnginePort:  7899,
+		OutPort:     7898,
+		SourceCIDRs: []string{"10.88.0.0/24"},
+		BlockQUIC:   true,
+	})
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v\n%s", res.Warnings, out)
+	}
+	wantPrefix := []string{
+		"AND,((DOMAIN,adashx.m.taobao.com),(SRC-IP-CIDR,10.88.0.0/24)),REJECT-DROP",
+		"AND,((DOMAIN-SUFFIX,gdt.qq.com),(SRC-IP-CIDR,10.88.0.0/24)),REJECT-DROP",
+		"AND,((AND,((DOMAIN-SUFFIX,cainiao.com),(AND,((NETWORK,UDP),(DST-PORT,443))))),(SRC-IP-CIDR,10.88.0.0/24)),REJECT",
+		"AND,((AND,((NOT,((DOMAIN-REGEX,.))),(IP-CIDR,203.119.204.170/32,no-resolve))),(SRC-IP-CIDR,10.88.0.0/24)),REJECT",
+	}
+	for i, w := range wantPrefix {
+		if p.Rules[i] != w {
+			t.Errorf("rule[%d] =\n  %s\nwant:\n  %s", i, p.Rules[i], w)
+		}
+	}
+	// Real upstream force-http-engine hosts and IPs must NOT be pinned to 198.18.0.2 in hosts:.
+	if len(p.Hosts) != 0 {
+		t.Fatalf("hosts should be empty for real upstream force-http-engine, got %v", p.Hosts)
+	}
+}

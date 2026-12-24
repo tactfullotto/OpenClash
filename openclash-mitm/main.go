@@ -277,7 +277,7 @@ func cmdRun(args []string) error {
 			log.Warn("override", "warning", w.String())
 		}
 		runner.Precompile(engine.Scripts)
-		log.Info("rules loaded", "overrides", len(overrides), "url-rewrite", len(engine.URL),
+		log.Info("rules loaded", "overrides", len(overrides), "http-rule", len(engine.HTTPRules), "url-rewrite", len(engine.URL),
 			"header-rewrite", len(engine.Header), "body-rewrite", len(engine.Body), "mock", len(engine.Mocks), "script", len(engine.Scripts))
 		return engine, warns
 	}
@@ -429,8 +429,8 @@ func cmdCheck(args []string) error {
 	for _, w := range warns {
 		fmt.Println("WARN", w.String())
 	}
-	fmt.Printf("overrides=%d mitm-hosts=%d url-rewrite=%d header-rewrite=%d body-rewrite=%d mock=%d script=%d\n",
-		len(overrides), len(stash.MITMHosts(overrides, hosts)), len(engine.URL), len(engine.Header), len(engine.Body), len(engine.Mocks), len(engine.Scripts))
+	fmt.Printf("overrides=%d mitm-hosts=%d http-rule=%d url-rewrite=%d header-rewrite=%d body-rewrite=%d mock=%d script=%d\n",
+		len(overrides), len(stash.MITMHosts(overrides, hosts)), len(engine.HTTPRules), len(engine.URL), len(engine.Header), len(engine.Body), len(engine.Mocks), len(engine.Scripts))
 	if len(errs) > 0 {
 		return errors.New("some overrides failed to load")
 	}

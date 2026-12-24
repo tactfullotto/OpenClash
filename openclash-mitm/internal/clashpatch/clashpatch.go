@@ -171,7 +171,8 @@ func Patch(config []byte, overrides []*stash.Override, opts Options) ([]byte, *R
 	var injected []string
 	for _, o := range overrides {
 		for _, raw := range o.Rules {
-			rule, err := convertOverrideRule(raw, policies, providerNames, src)
+			expanded := o.ExpandString(raw)
+			rule, err := convertOverrideRule(expanded, policies, providerNames, src)
 			if err != nil {
 				warn("%s: rule %q skipped: %v", o.DisplayName(), raw, err)
 				continue
@@ -264,7 +265,7 @@ func convertOverrideRule(raw string, policies, providers map[string]bool, src *r
 	if !policies[policy] {
 		return "", fmt.Errorf("policy %q does not exist in the config", policy)
 	}
-	topParams := expr.Params
+	topParams := filterMihomoParams(expr.Type, expr.Params)
 	if isLogic(expr.Type) {
 		expr.Params = nil
 	}
@@ -469,7 +470,10 @@ func providerFileName(name, format string) string {
 // domains never resolve to a public website when DNS leaks.
 const mitmDNSHost = "198.18.0.2"
 
-// injectDNSHosts writes Clash hosts entries for MITM hostnames.
+// injectDNSHosts writes Clash hosts entries for virtual local-only hijack
+// domains (such as boxjs.com) so they resolve locally even outside Fake-IP
+// mode. Real upstream force-http-engine hosts (e.g. amdc.m.taobao.com:80) and
+// IP literals are skipped so non-rejected traffic can still dial the real origin.
 func injectDNSHosts(root *yaml.Node, hostList []string) {
 	if len(hostList) == 0 {
 		return
@@ -478,7 +482,7 @@ func injectDNSHosts(root *yaml.Node, hostList []string) {
 	seen := map[string]bool{}
 	for _, raw := range hostList {
 		key := clashHostKey(raw)
-		if key == "" || seen[key] {
+		if key == "" || seen[key] || !isVirtualHijackHost(key) {
 			continue
 		}
 		seen[key] = true
@@ -493,6 +497,18 @@ func injectDNSHosts(root *yaml.Node, hostList []string) {
 	if len(hosts.Content) == 0 {
 		deleteKey(root, "hosts")
 	}
+}
+
+func isVirtualHijackHost(clashKey string) bool {
+	k := strings.ToLower(strings.TrimPrefix(clashKey, "+."))
+	if net.ParseIP(strings.Trim(k, "[]")) != nil {
+		return false
+	}
+	switch k {
+	case "boxjs.com", "boxjs.net", "script.hub", "sub.store":
+		return true
+	}
+	return strings.HasSuffix(k, ".boxjs.com") || strings.HasSuffix(k, ".boxjs.net")
 }
 
 // cleanSniffer reverts sniffer entries injected or flipped by Patch.

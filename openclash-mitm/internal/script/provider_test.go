@@ -206,3 +206,30 @@ func TestLoaderDownloadMaxRetriesExhausted(t *testing.T) {
 		t.Fatalf("attempts = %d, want 5 (1 initial + 4 retries)", got)
 	}
 }
+
+func TestLoaderCacheInvalidatesOnURLChange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3.js":
+			_, _ = w.Write([]byte("// v3"))
+		case "/v4.js":
+			_, _ = w.Write([]byte("// v4"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	l, err := NewLoader(t.TempDir(), srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := l.Load("WeatherKit.response", Provider{URL: srv.URL + "/v3.js", Interval: 86400})
+	if err != nil || c1 != "// v3" {
+		t.Fatalf("v3 load: code=%q err=%v", c1, err)
+	}
+	c2, err := l.Load("WeatherKit.response", Provider{URL: srv.URL + "/v4.js", Interval: 86400})
+	if err != nil || c2 != "// v4" {
+		t.Fatalf("v4 load after URL change: code=%q err=%v", c2, err)
+	}
+}

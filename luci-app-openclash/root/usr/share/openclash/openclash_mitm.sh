@@ -9,6 +9,7 @@
 MITM_BIN="/etc/openclash/core/openclash_mitm"
 MITM_DIR="/etc/openclash/mitm"
 MITM_OVERRIDE_DIR="${MITM_DIR}/overrides"
+MITM_WEATHERKIT="${MITM_DIR}/builtin_weatherkit.stoverride"
 MITM_CA_CERT="${MITM_DIR}/ca.crt"
 MITM_CA_KEY="${MITM_DIR}/ca.key"
 MITM_CUSTOM="/etc/openclash/custom/openclash_custom_mitm.stoverride"
@@ -17,6 +18,224 @@ MITM_MANIFEST="/tmp/openclash_mitm.manifest"
 
 mitm_enabled() {
    [ "$(uci_get_config "mitm_enable" || echo 0)" = "1" ]
+}
+
+weatherkit_enabled() {
+   [ "$(uci_get_config "mitm_weatherkit_enable" || echo 0)" = "1" ]
+}
+
+yaml_quote() {
+   local s="$1"
+   s="${s//\\/\\\\}"
+   s="${s//\"/\\\"}"
+   s="${s//$'\r'/}"
+   s="${s//$'\n'/}"
+   printf '"%s"' "$s"
+}
+
+emit_yaml_str_list() {
+   local indent="$1" key="$2" raw="$3" item
+   local items=()
+   raw="${raw//,/ }"
+   for item in $raw; do
+      [ -n "$item" ] && items+=("$item")
+   done
+   if [ ${#items[@]} -eq 0 ]; then
+      printf '%s%s: "[]"\n' "$indent" "$key"
+      return 0
+   fi
+   printf '%s%s:\n' "$indent" "$key"
+   for item in "${items[@]}"; do
+      printf '%s  - %s\n' "$indent" "$(yaml_quote "$item")"
+   done
+}
+
+# Generate the built-in iRingo WeatherKit override from UCI settings.
+generate_weatherkit_override() {
+   if ! weatherkit_enabled; then
+      rm -f "$MITM_WEATHERKIT" "${MITM_WEATHERKIT}.tmp"
+      return 0
+   fi
+
+   local channel tag ver base_url
+   channel=$(uci_get_config "mitm_wk_channel" || echo "v4")
+   case "$channel" in
+      v3)
+         tag="v3.3.2"
+         ver="3.3.2"
+         ;;
+      *)
+         channel="v4"
+         tag="v4.0.0-beta5"
+         ver="4.0.0-beta5"
+         ;;
+   esac
+   base_url="https://github.com/NSRingo/WeatherKit/releases/download/${tag}"
+
+   local datasets weather_replace weather_provider alerts_provider nexthour_provider
+   local pollutants_provider aq_index_replace aq_index_provider aq_algorithm
+   local aq_force_primary aq_allow_overrange caiyun_token qweather_host qweather_token waqi_token
+   local storage log_level block_asn_quic
+
+   if datasets=$(uci_get_config "mitm_wk_datasets"); then
+      :
+   else
+      datasets="airQuality currentWeather forecastDaily forecastHourly forecastNextHour weatherAlerts"
+   fi
+   weather_replace=$(uci_get_config "mitm_wk_weather_replace" || echo "CN")
+   [ -z "$weather_replace" ] && weather_replace="CN"
+   weather_provider=$(uci_get_config "mitm_wk_weather_provider" || echo "ColorfulClouds")
+   [ -z "$weather_provider" ] && weather_provider="ColorfulClouds"
+   alerts_provider=$(uci_get_config "mitm_wk_alerts_provider" || echo "QWeatherWeb")
+   [ -z "$alerts_provider" ] && alerts_provider="QWeatherWeb"
+   nexthour_provider=$(uci_get_config "mitm_wk_nexthour_provider" || echo "ColorfulClouds")
+   [ -z "$nexthour_provider" ] && nexthour_provider="ColorfulClouds"
+   pollutants_provider=$(uci_get_config "mitm_wk_pollutants_provider" || echo "ColorfulClouds")
+   [ -z "$pollutants_provider" ] && pollutants_provider="ColorfulClouds"
+   if aq_index_replace=$(uci_get_config "mitm_wk_aq_index_replace"); then
+      :
+   else
+      aq_index_replace="HJ6332012"
+   fi
+   aq_index_provider=$(uci_get_config "mitm_wk_aq_index_provider" || echo "Calculate")
+   [ -z "$aq_index_provider" ] && aq_index_provider="Calculate"
+   aq_algorithm=$(uci_get_config "mitm_wk_aq_algorithm" || echo "EU_EAQI")
+   [ -z "$aq_algorithm" ] && aq_algorithm="EU_EAQI"
+
+   aq_force_primary=$(uci_get_config "mitm_wk_aq_force_primary" || echo "1")
+   [ "$aq_force_primary" = "0" ] && aq_force_primary="false" || aq_force_primary="true"
+   aq_allow_overrange=$(uci_get_config "mitm_wk_aq_allow_overrange" || echo "1")
+   [ "$aq_allow_overrange" = "0" ] && aq_allow_overrange="false" || aq_allow_overrange="true"
+
+   caiyun_token=$(uci_get_config "mitm_wk_caiyun_token" || true)
+   qweather_host=$(uci_get_config "mitm_wk_qweather_host" || echo "devapi.qweather.com")
+   [ -z "$qweather_host" ] && qweather_host="devapi.qweather.com"
+   qweather_token=$(uci_get_config "mitm_wk_qweather_token" || true)
+   waqi_token=$(uci_get_config "mitm_wk_waqi_token" || true)
+
+   storage=$(uci_get_config "mitm_wk_storage" || echo "Argument")
+   [ -z "$storage" ] && storage="Argument"
+   log_level=$(uci_get_config "mitm_wk_log_level" || echo "WARN")
+   [ -z "$log_level" ] && log_level="WARN"
+   block_asn_quic=$(uci_get_config "mitm_wk_block_apple_asn_quic" || echo "0")
+
+   _emit_wk_argument() {
+      printf '      argument:\n'
+      emit_yaml_str_list "        " "DataSets" "$datasets"
+      printf '        Weather.Replace:\n'
+      printf '          - %s\n' "$(yaml_quote "$weather_replace")"
+      printf '        Weather.Provider: %s\n' "$(yaml_quote "$weather_provider")"
+      printf '        WeatherAlerts.Provider: %s\n' "$(yaml_quote "$alerts_provider")"
+      printf '        NextHour.Provider: %s\n' "$(yaml_quote "$nexthour_provider")"
+      printf '        AirQuality.Current.Pollutants.Provider: %s\n' "$(yaml_quote "$pollutants_provider")"
+      emit_yaml_str_list "        " "AirQuality.Current.Index.Replace" "$aq_index_replace"
+      printf '        AirQuality.Current.Index.Provider: %s\n' "$(yaml_quote "$aq_index_provider")"
+      printf '        AirQuality.Current.Index.ForceCNPrimaryPollutants: %s\n' "$aq_force_primary"
+      printf '        AirQuality.Calculate.Algorithm: %s\n' "$(yaml_quote "$aq_algorithm")"
+      printf '        AirQuality.Calculate.AllowOverRange: %s\n' "$aq_allow_overrange"
+      printf '        API.QWeather.Host: %s\n' "$(yaml_quote "$qweather_host")"
+      [ -n "$caiyun_token" ] && printf '        API.ColorfulClouds.Token: %s\n' "$(yaml_quote "$caiyun_token")"
+      [ -n "$qweather_token" ] && printf '        API.QWeather.Token: %s\n' "$(yaml_quote "$qweather_token")"
+      [ -n "$waqi_token" ] && printf '        API.WAQI.Token: %s\n' "$(yaml_quote "$waqi_token")"
+      printf '        Storage: %s\n' "$(yaml_quote "$storage")"
+      printf '        LogLevel: %s\n' "$(yaml_quote "$log_level")"
+   }
+
+   mkdir -p "$MITM_DIR"
+   local tmp="${MITM_WEATHERKIT}.tmp"
+   {
+      cat <<EOF
+# Auto-generated by OpenClash MITM built-in WeatherKit panel.
+# Source: https://nsringo.github.io/guide/Weather/weather-kit.html
+name: " iRingo: 🌤 WeatherKit (Built-in)"
+desc: "Built-in iRingo WeatherKit ${ver} managed by OpenClash LuCI"
+homepage: "https://NSRingo.github.io/guide/Weather/weather-kit"
+version: "${ver}"
+
+rules:
+  - DOMAIN,weather-analytics-events.apple.com,REJECT-DROP
+  - DOMAIN-SUFFIX,tthr.apple.com,REJECT-DROP
+  - DOMAIN,tether.edge.apple,REJECT-DROP
+EOF
+      if [ "$block_asn_quic" = "1" ]; then
+         if [ "$channel" = "v4" ]; then
+            printf '  - AND,((OR,((IP-ASN,714,no-resolve),(IP-ASN,6185,no-resolve))),(PROTOCOL,QUIC),(NOT,((DOMAIN,mask-api.icloud.com)))),REJECT-DROP\n'
+         else
+            printf '  - AND,((OR,((IP-ASN,714,no-resolve),(IP-ASN,6185,no-resolve))),(PROTOCOL,QUIC)),REJECT-DROP\n'
+         fi
+      fi
+      cat <<'EOF'
+
+http:
+  mitm:
+    - "weatherkit.apple.com"
+  script:
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/availability\/
+      name: WeatherKit.api.v1.availability.response
+      type: response
+      require-body: true
+EOF
+      _emit_wk_argument
+      cat <<'EOF'
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/airQualityScale\/
+      name: WeatherKit.api.v1.airQualityScale.request
+      type: request
+EOF
+      _emit_wk_argument
+      cat <<'EOF'
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?[^#]*&ids=[^&#]*-[0-9]{9}(?:&|$)
+      name: WeatherKit.api.v1.weatherAlerts.request
+      type: request
+EOF
+      _emit_wk_argument
+      cat <<'EOF'
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?[^#]*&ids=-?[0-9]+(?:\.[0-9]+)?,-?[0-9]+(?:\.[0-9]+)?(?:&|$)
+      name: WeatherKit.api.v1.weatherAlerts.request
+      type: request
+EOF
+      _emit_wk_argument
+      cat <<'EOF'
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v2\/weather\/
+      name: WeatherKit.api.v2.weather.response
+      type: response
+      require-body: true
+      binary-mode: true
+EOF
+      _emit_wk_argument
+      if [ "$channel" = "v4" ]; then
+         cat <<'EOF'
+    - match: ^https?:\/\/weatherkit\.apple\.com\/api\/v3\/weather\/
+      name: WeatherKit.api.v3.weather.response
+      type: response
+      require-body: true
+      binary-mode: true
+EOF
+         _emit_wk_argument
+      fi
+      cat <<EOF
+
+script-providers:
+  WeatherKit.api.v1.availability.response:
+    url: ${base_url}/response.bundle.js
+    interval: 86400
+  WeatherKit.api.v1.airQualityScale.request:
+    url: ${base_url}/request.bundle.js
+    interval: 86400
+  WeatherKit.api.v1.weatherAlerts.request:
+    url: ${base_url}/request.bundle.js
+    interval: 86400
+  WeatherKit.api.v2.weather.response:
+    url: ${base_url}/response.bundle.js
+    interval: 86400
+EOF
+      if [ "$channel" = "v4" ]; then
+         cat <<EOF
+  WeatherKit.api.v3.weather.response:
+    url: ${base_url}/response.bundle.js
+    interval: 86400
+EOF
+      fi
+   } > "$tmp" && mv -f "$tmp" "$MITM_WEATHERKIT"
 }
 
 # Names are often non-ASCII, so a hash keeps sanitised file names unique.
@@ -99,6 +318,7 @@ collect_override() {
 build_override_args() {
    OVERRIDE_ARGS=()
    mitm_custom_in_use && OVERRIDE_ARGS+=(--override "$MITM_CUSTOM")
+   weatherkit_enabled && [ -s "$MITM_WEATHERKIT" ] && OVERRIDE_ARGS+=(--override "$MITM_WEATHERKIT")
    config_load "openclash"
    config_foreach collect_override "mitm_override"
    local hosts
@@ -120,6 +340,9 @@ write_manifest() {
    {
       if mitm_custom_in_use; then
          printf 'override=%s\n' "$MITM_CUSTOM"
+      fi
+      if weatherkit_enabled && [ -s "$MITM_WEATHERKIT" ]; then
+         printf 'override=%s\n' "$MITM_WEATHERKIT"
       fi
       config_load "openclash"
       config_foreach _manifest_override "mitm_override"
@@ -155,6 +378,7 @@ cmd_patch() {
       return 1
    fi
    ensure_ca || return 1
+   generate_weatherkit_override
    config_load "openclash"
    config_foreach update_override "mitm_override" 0
    build_override_args
@@ -186,6 +410,7 @@ EOF
 # Replaces the shell so procd supervises the engine itself.
 cmd_run() {
    local cert_port max_body skip_verify lan_ip cert_listen=""
+   generate_weatherkit_override
    write_manifest
    cert_port=$(uci_get_config "mitm_cert_port" || echo 7900)
    max_body=$(uci_get_config "mitm_max_body_size" || echo 4)
@@ -225,6 +450,7 @@ engine_pids() {
 # Send SIGHUP so the running engine hot-reloads overrides without dropping connections.
 reload_engine() {
    local pid
+   generate_weatherkit_override
    write_manifest
    for pid in $(engine_pids); do
       kill -HUP "$pid" 2>/dev/null
@@ -253,6 +479,10 @@ cmd_regen_ca() {
 }
 
 cmd_update() {
+   generate_weatherkit_override
+   if weatherkit_enabled; then
+      rm -f "${MITM_DIR}/scripts"/WeatherKit.*.js
+   fi
    config_load "openclash"
    config_foreach update_override "mitm_override" 1
    return 0

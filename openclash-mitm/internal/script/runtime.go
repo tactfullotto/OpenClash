@@ -287,7 +287,11 @@ func (r *Runner) install(ctx context.Context, vm *goja.Runtime, loop *eventloop.
 	_ = reqObj.Set("method", in.Method)
 	_ = reqObj.Set("headers", headersToObject(vm, in.Headers))
 	if rule.RequireBody {
-		_ = reqObj.Set("body", bodyToJS(vm, in.Body, rule.BinaryMode))
+		b := bodyToJS(vm, in.Body, rule.BinaryMode)
+		_ = reqObj.Set("body", b)
+		if rule.BinaryMode {
+			_ = reqObj.Set("bodyBytes", b)
+		}
 	}
 	if err := vm.Set("$request", reqObj); err != nil {
 		return err
@@ -298,7 +302,11 @@ func (r *Runner) install(ctx context.Context, vm *goja.Runtime, loop *eventloop.
 		_ = respObj.Set("status", in.Status)
 		_ = respObj.Set("headers", headersToObject(vm, in.RespHeaders))
 		if rule.RequireBody {
-			_ = respObj.Set("body", bodyToJS(vm, in.RespBody, rule.BinaryMode))
+			b := bodyToJS(vm, in.RespBody, rule.BinaryMode)
+			_ = respObj.Set("body", b)
+			if rule.BinaryMode {
+				_ = respObj.Set("bodyBytes", b)
+			}
 		}
 		if err := vm.Set("$response", respObj); err != nil {
 			return err
@@ -562,6 +570,9 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 	if bv := obj.Get("body"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
 		res.Body = valueToBody(vm, bv, rule.BinaryMode)
 		res.BodySet = true
+	} else if bbv := obj.Get("bodyBytes"); bbv != nil && !goja.IsUndefined(bbv) && !goja.IsNull(bbv) {
+		res.Body = valueToBody(vm, bbv, true)
+		res.BodySet = true
 	}
 	if rv := obj.Get("response"); rv != nil && !goja.IsUndefined(rv) && !goja.IsNull(rv) {
 		if robj, ok := unwrapJSObject(rv); ok && robj.ClassName() == "Object" {
@@ -576,6 +587,8 @@ func parseDone(vm *goja.Runtime, rule *rewrite.ScriptRule, call goja.FunctionCal
 			}
 			if bv := robj.Get("body"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
 				dr.Body = valueToBody(vm, bv, rule.BinaryMode)
+			} else if bbv := robj.Get("bodyBytes"); bbv != nil && !goja.IsUndefined(bbv) && !goja.IsNull(bbv) {
+				dr.Body = valueToBody(vm, bbv, true)
 			}
 			res.Response = dr
 		}
@@ -721,9 +734,38 @@ func argumentToJS(vm *goja.Runtime, arg any) goja.Value {
 	if arg == nil {
 		return goja.Undefined()
 	}
-	switch v := arg.(type) {
-	case string:
-		return vm.ToValue(v)
+	return goToJSValue(vm, arg)
+}
+
+func goToJSValue(vm *goja.Runtime, v any) goja.Value {
+	if v == nil {
+		return goja.Null()
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		obj := vm.NewObject()
+		for k, item := range x {
+			_ = obj.Set(k, goToJSValue(vm, item))
+		}
+		return obj
+	case map[any]any:
+		obj := vm.NewObject()
+		for k, item := range x {
+			_ = obj.Set(fmt.Sprint(k), goToJSValue(vm, item))
+		}
+		return obj
+	case []any:
+		elems := make([]any, len(x))
+		for i, item := range x {
+			elems[i] = goToJSValue(vm, item)
+		}
+		return vm.NewArray(elems...)
+	case []string:
+		elems := make([]any, len(x))
+		for i, item := range x {
+			elems[i] = item
+		}
+		return vm.NewArray(elems...)
 	default:
 		return vm.ToValue(v)
 	}

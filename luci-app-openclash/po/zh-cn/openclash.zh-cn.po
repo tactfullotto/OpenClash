@@ -4530,3 +4530,288 @@ msgstr "引擎下载地址"
 
 msgid "Leave Empty To Use The Official Core Branch, {arch} Is Replaced With The Core Compiled Version Of Plugin Settings"
 msgstr "留空使用官方 core 分支，{arch} 会被替换为插件设置中的内核编译版本"
+
+msgid "WeatherKit"
+msgstr "天气增强 (WeatherKit)"
+
+msgid "Enable iRingo WeatherKit"
+msgstr "启用 iRingo WeatherKit 天气增强"
+
+msgid "Built-in Apple Weather enhancement for iOS 18+, iPadOS 18+, macOS 15+, and watchOS 11+ (unlock all data sets, replace weather/alerts/AQI, add next-hour precipitation). Configure directly here without BoxJs; please disable duplicate WeatherKit entries in Override Subscriptions. First enable/disable requires Apply Settings; parameter changes take effect immediately via Commit Settings."
+msgstr "内置适用于 iOS 18+ / iPadOS 18+ / macOS 15+ / watchOS 11+ 的 Apple 天气增强（解锁全部天气数据集、替换天气/预警/空气质量、添加未来一小时降水）。可免 BoxJs 直接在此配置；启用后请勿在下方「覆写订阅」中重复启用 WeatherKit。首次启停需点击「应用配置」，修改参数点击「保存配置」即可热重载生效。"
+
+msgid "Official Guide"
+msgstr "官方指南"
+
+msgid "WeatherKit Version"
+msgstr "WeatherKit 版本通道"
+
+msgid "v4.0.0-beta5 (Recommended, Supports API v2 + v3 / iOS 18-26+)"
+msgstr "v4.0.0-beta5（推荐，支持 API v2 + v3 / iOS 18–26+）"
+
+msgid "v3.3.2 (Stable, API v2 Only)"
+msgstr "v3.3.2（正式版，仅支持 API v2）"
+
+msgid "Newer iOS versions request /api/v3/weather/, which requires v4.0.0-beta5"
+msgstr "新版 iOS 会请求 /api/v3/weather/ 接口，需使用 v4.0.0-beta5 才能生效"
+
+msgid "WeatherKit DataSets"
+msgstr "[数据集]"
+
+msgid "Air Quality"
+msgstr "空气质量"
+
+msgid "Current Weather"
+msgstr "当前天气"
+
+msgid "Daily Forecast"
+msgstr "每日预报"
+
+msgid "Hourly Forecast"
+msgstr "每小时预报"
+
+msgid "Next Hour Precipitation"
+msgstr "未来一小时降水强度"
+
+msgid "Weather Alerts"
+msgstr "天气预警"
+
+msgid "Select WeatherKit data sets to parse and enhance; unselected slots pass through Apple's original data"
+msgstr "选择需要解析并增强的数据集；未勾选的数据槽保持 Apple 原始内容透传"
+
+msgid "Weather Replace Scope (Regex)"
+msgstr "[天气] 替换范围（正则）"
+
+msgid "Country/region code regular expression for replacing weather data; defaults to CN (Mainland China)"
+msgstr "匹配国家或地区代码的正则表达式，仅替换匹配地区的天气数据，默认 CN（中国大陆）"
+
+msgid "Weather Data Provider"
+msgstr "[天气] 数据源"
+
+msgid "ColorfulClouds (Default)"
+msgstr "彩云天气（默认）"
+
+msgid "QWeather (Requires Host & Token)"
+msgstr "和风天气（需填写主机与令牌）"
+
+msgid "WeatherKit (Keep Apple Original)"
+msgstr "WeatherKit（保留 Apple 原始数据）"
+
+msgid "Provider used to replace current weather, hourly forecast, and 10-day daily forecast"
+msgstr "用于替换当前天气、每小时预报与 10 日天气预报的数据源"
+
+msgid "Weather Alerts Provider"
+msgstr "[天气预警] 数据源"
+
+msgid "QWeather Web (Default, No Token Needed)"
+msgstr "和风天气网页（默认，无需令牌）"
+
+msgid "QWeather API (Requires Host & Token)"
+msgstr "和风天气 API（需填写主机与令牌）"
+
+msgid "ColorfulClouds API (Requires Token)"
+msgstr "彩云天气 API（需填写令牌）"
+
+msgid "WeatherKit (Do Not Modify)"
+msgstr "WeatherKit（不修改）"
+
+msgid "Provider used to enhance weather alerts"
+msgstr "用于修改和增强天气预警的数据源"
+
+msgid "Next Hour Precipitation Provider"
+msgstr "[未来一小时降水强度] 数据源"
+
+msgid "WeatherKit (Do Not Add)"
+msgstr "WeatherKit（不添加）"
+
+msgid "Provider used to supply minute-by-minute next-hour precipitation"
+msgstr "用于补充未来一小时分钟级降水强度的数据源"
+
+msgid "Current Pollutants Provider"
+msgstr "[今日污染物] 数据源"
+
+msgid "Provider used to fill missing air pollutant concentrations"
+msgstr "用于填补空气污染物浓度的数据源"
+
+msgid "Air Quality Index Replace Targets"
+msgstr "[今日空气指数] 替换目标"
+
+msgid "China AQI"
+msgstr "中国 AQI"
+
+msgid "US AQI"
+msgstr "美国 AQI"
+
+msgid "EU EAQI"
+msgstr "欧盟 EAQI"
+
+msgid "Germany LQI"
+msgstr "德国 LQI"
+
+msgid "Canada AQHI"
+msgstr "加拿大 AQHI"
+
+msgid "Singapore PSI"
+msgstr "新加坡 PSI"
+
+msgid "UK DAQI"
+msgstr "英国 DAQI"
+
+msgid "France IQA"
+msgstr "法国 IQA"
+
+msgid "Korea CAI"
+msgstr "韩国 CAI"
+
+msgid "Austria AQI"
+msgstr "奥地利 AQI"
+
+msgid "Belgium BelAQI"
+msgstr "比利时 BelAQI"
+
+msgid "Ireland AQIH"
+msgstr "爱尔兰 AQIH"
+
+msgid "Czech AQI"
+msgstr "捷克 AQI"
+
+msgid "Netherlands LKI"
+msgstr "荷兰 LKI"
+
+msgid "Switzerland KBI"
+msgstr "瑞士 KBI"
+
+msgid "Spain ICA"
+msgstr "西班牙 ICA"
+
+msgid "Mexico ICARS"
+msgstr "墨西哥 ICARS"
+
+msgid "India NAQI"
+msgstr "印度 NAQI"
+
+msgid "Replace the air quality index for the selected regional AQI standards"
+msgstr "选择需要替换空气质量指数的地区标准"
+
+msgid "Air Quality Index Provider"
+msgstr "[今日空气指数] 数据源"
+
+msgid "iRingo Built-in Algorithm (Default)"
+msgstr "iRingo 内置算法（默认）"
+
+msgid "ColorfulClouds US AQI (2018-09)"
+msgstr "彩云天气（美标，2018 年 9 月版）"
+
+msgid "ColorfulClouds CN AQI (2012-02)"
+msgstr "彩云天气（国标，2012 年 2 月版）"
+
+msgid "QWeather CN AQI (2012-02)"
+msgstr "和风天气（国标，2012 年 2 月版）"
+
+msgid "Source used to calculate or replace the air quality index"
+msgstr "用于计算或替换今日空气质量指数的数据源"
+
+msgid "Built-in AQI Algorithm"
+msgstr "[iRingo 内置算法] 算法"
+
+msgid "EU EAQI (ETC HE Report 2024/17, Default)"
+msgstr "欧盟 EAQI（ETC HE Report 2024/17，默认）"
+
+msgid "US InstantCast (EPA-454/B-24-002)"
+msgstr "美标 InstantCast（EPA-454/B-24-002）"
+
+msgid "CN InstantCast (HJ 633-2012)"
+msgstr "国标 InstantCast（HJ 633—2012）"
+
+msgid "CN InstantCast (HJ 633 2025 Draft)"
+msgstr "国标 InstantCast（HJ 633 2025 年草案）"
+
+msgid "Germany LQI (FB001846)"
+msgstr "德国 LQI（FB001846）"
+
+msgid "Hong Kong AQHI"
+msgstr "香港 AQHI"
+
+msgid "AQHI-Multi (China)"
+msgstr "AQHI-Multi（中国）"
+
+msgid "AQHI-Multi (China + Hong Kong)"
+msgstr "AQHI-Multi（中国+香港）"
+
+msgid "China Mortality Risk AQHI"
+msgstr "中国（致死风险）AQHI"
+
+msgid "China Mortality Risk + Hong Kong AQHI"
+msgstr "中国（致死风险）+香港 AQHI"
+
+msgid "None (Do Not Convert)"
+msgstr "不转换"
+
+msgid "Local AQI calculation algorithm used when Air Quality Index Provider is iRingo Built-in Algorithm"
+msgstr "当「今日空气指数数据源」为 iRingo 内置算法时，用于本地计算空气指数的算法"
+
+msgid "Force Primary Pollutant"
+msgstr "[今日空气指数] 强制主要污染物"
+
+msgid "Ignore China HJ 633-2012 AQI > 50 threshold and always display the highest-IAQI pollutant as primary"
+msgstr "忽略国标 HJ 633—2012 仅在 AQI > 50 时显示主要污染物的限制，始终显示 IAQI 最大的污染物"
+
+msgid "Allow AQI Over 500"
+msgstr "[iRingo 内置算法] 允许指数超标"
+
+msgid "Allow US and CN AQI values to exceed 500"
+msgstr "允许美标和国标空气质量指数超过 500（超过后天气 App 中的颜色圆点会隐藏）"
+
+msgid "ColorfulClouds API Token"
+msgstr "[API] 彩云天气令牌"
+
+msgid "Leave empty to use built-in default"
+msgstr "留空使用脚本内置默认能力"
+
+msgid "Optional. Do not enter a free developer token if you need minute-by-minute precipitation"
+msgstr "可选。彩云天气分钟级降水不对普通开发者开放，请勿填写普通开发者令牌"
+
+msgid "QWeather API Host"
+msgstr "[API] 和风天气主机"
+
+msgid "API hostname assigned by QWeather for your subscription"
+msgstr "和风天气为您的订阅分配的 API 主机名"
+
+msgid "QWeather API Token"
+msgstr "[API] 和风天气令牌"
+
+msgid "Optional, required when using QWeather API"
+msgstr "可选，使用和风天气 API 数据源时填写"
+
+msgid "WAQI API Token"
+msgstr "[API] WAQI 令牌"
+
+msgid "Optional, enables WAQI advanced API"
+msgstr "可选，填写后自动启用 WAQI 高级 API"
+
+msgid "Config Priority"
+msgstr "[储存] 配置优先级"
+
+msgid "OpenClash Panel First (Fallback to BoxJs & Built-in)"
+msgstr "优先本面板参数（未设置项回退 BoxJs 与内置默认）"
+
+msgid "BoxJs First (Fallback to Panel & Built-in)"
+msgstr "优先 BoxJs（未设置项回退本面板与内置默认）"
+
+msgid "Script Built-in Defaults Only"
+msgstr "仅使用脚本内置默认配置"
+
+msgid "Choose whether parameters configured on this page or BoxJs take precedence"
+msgstr "选择本页面参数与 BoxJs 配置的覆盖顺序"
+
+msgid "WeatherKit Script Log Level"
+msgstr "[调试] 脚本日志等级"
+
+msgid "Keep WARN for daily use; raise to INFO or DEBUG only when troubleshooting"
+msgstr "日常建议保持 WARN；排查天气改写问题时再调高至 INFO 或 DEBUG"
+
+msgid "Block All Apple ASN QUIC"
+msgstr "拦截全部 Apple ASN QUIC 流量"
+
+msgid "Not recommended. OpenClash MITM already fast-rejects UDP/443 for weatherkit.apple.com; enabling this adds global Apple ASN (714/6185) QUIC REJECT-DROP"
+msgstr "不推荐。OpenClash MITM 已对 weatherkit.apple.com 精准快速拒绝 UDP/443；开启此项会额外对 Apple ASN (714/6185) 全局 QUIC 执行 REJECT-DROP"

@@ -583,3 +583,81 @@ func TestPrecompilePrunesStaleEntries(t *testing.T) {
 		t.Fatal("active r2 was pruned")
 	}
 }
+
+func TestBinaryModeBodyBytesAndJSONDecode(t *testing.T) {
+	r := testRunner(t)
+
+	// WeatherKit v3 JSON response under binary-mode: true reads $response.bodyBytes,
+	// decodes UTF-8 JSON, clears bodyBytes, and sets string body.
+	code := `
+if (!($response.body instanceof Uint8Array)) throw new Error("body not Uint8Array");
+if (!($response.bodyBytes instanceof Uint8Array)) throw new Error("bodyBytes not Uint8Array");
+const raw = new TextDecoder("utf-8", {fatal: true}).decode(new Uint8Array($response.bodyBytes));
+const obj = JSON.parse(raw);
+obj.provider = "ColorfulClouds";
+$response.bodyBytes = undefined;
+$response.body = JSON.stringify(obj);
+$done($response);
+`
+	binRule, err := rewrite.NewScriptRule("^https://a", "wk3-json", "response", "t", true, true, 5, 0, nil, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Run(binRule, Input{
+		URL: "https://a/api/v3/weather/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200,
+		RespHeaders: http.Header{"Content-Type": []string{"application/json"}},
+		RespBody:    []byte(`{"provider":"Apple"}`),
+	})
+	if err != nil || res.Kind != ResultMutate || !res.BodySet {
+		t.Fatalf("wk3-json: res=%+v err=%v", res, err)
+	}
+	if string(res.Body) != `{"provider":"ColorfulClouds"}` {
+		t.Fatalf("wk3-json body = %q", string(res.Body))
+	}
+
+	// $done({ bodyBytes }) fallback when body is omitted.
+	codeQX := `$done({ bodyBytes: new Uint8Array([1, 2, 3, 4]) });`
+	qxRule, err := rewrite.NewScriptRule("^https://a", "qx-bytes", "response", "t", true, true, 5, 0, nil, codeQX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.Run(qxRule, Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{}, RespBody: []byte{9},
+	})
+	if err != nil || !res.BodySet || !bytes.Equal(res.Body, []byte{1, 2, 3, 4}) {
+		t.Fatalf("qx-bytes: res=%+v err=%v", res, err)
+	}
+}
+
+func TestStructuredArgumentNativeJS(t *testing.T) {
+	r := testRunner(t)
+	arg := map[string]any{
+		"DataSets":         []any{"airQuality", "currentWeather"},
+		"Weather.Provider": "ColorfulClouds",
+		"Flag":             true,
+		"Nested":           map[string]any{"Mode": "Scale"},
+	}
+	code := `
+if (Object.getPrototypeOf($argument) !== Object.prototype) throw new Error("arg proto");
+if (!Array.isArray($argument.DataSets)) throw new Error("DataSets not Array");
+if ($argument.DataSets.length !== 2 || $argument.DataSets[0] !== "airQuality") throw new Error("DataSets values");
+if (Object.getPrototypeOf($argument.Nested) !== Object.prototype) throw new Error("nested proto");
+$done({ body: JSON.stringify($argument) });
+`
+	sr, err := rewrite.NewScriptRule("^https://a", "arg-obj", "response", "t", false, false, 5, 0, arg, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Run(sr, Input{
+		URL: "https://a/", Method: "GET", Headers: http.Header{},
+		HasResponse: true, Status: 200, RespHeaders: http.Header{},
+	})
+	if err != nil || res.Kind != ResultMutate {
+		t.Fatalf("structured arg: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(string(res.Body), `"Weather.Provider":"ColorfulClouds"`) {
+		t.Fatalf("body = %q", string(res.Body))
+	}
+}

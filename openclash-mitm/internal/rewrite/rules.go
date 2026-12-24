@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -235,22 +236,25 @@ func ParseHeaderRewrite(line, source string) (*HeaderRule, error) {
 // ParseBodyRewrite parses "<regex> <request|response>-replace-regex <re> <with> [<re> <with>...]"
 // and "<regex> <request|response>-jq <expression>".
 func ParseBodyRewrite(line, source string) (*BodyRule, error) {
-	tok, err := tokenize(line)
+	pat, phaseOp, rest, err := splitFirstTwoTokens(line)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("body-rewrite expects at least 3 fields: %w", err)
 	}
-	if len(tok) < 3 {
-		return nil, fmt.Errorf("body-rewrite expects at least 3 fields, got %d", len(tok))
+	if rest == "" {
+		return nil, fmt.Errorf("body-rewrite expects at least 3 fields, got 2")
 	}
-	phase, op, err := splitPhaseOp(tok[1])
+	phase, op, err := splitPhaseOp(phaseOp)
 	if err != nil {
 		return nil, err
 	}
 	rule := &BodyRule{Raw: line, Source: source, Phase: phase, Op: BodyOp(op)}
 	switch rule.Op {
 	case BodyReplaceRegex:
-		args := tok[2:]
-		if len(args)%2 != 0 {
+		args, err := tokenize(rest)
+		if err != nil {
+			return nil, err
+		}
+		if len(args) == 0 || len(args)%2 != 0 {
 			return nil, fmt.Errorf("body replace-regex needs regex/replacement pairs")
 		}
 		for i := 0; i < len(args); i += 2 {
@@ -261,7 +265,7 @@ func ParseBodyRewrite(line, source string) (*BodyRule, error) {
 			rule.pairs = append(rule.pairs, replacePair{re: re, with: args[i+1]})
 		}
 	case BodyJQ:
-		q, err := gojq.Parse(strings.Join(tok[2:], " "))
+		q, err := parseJQExpr(rest)
 		if err != nil {
 			return nil, fmt.Errorf("invalid jq expression: %w", err)
 		}
@@ -269,12 +273,36 @@ func ParseBodyRewrite(line, source string) (*BodyRule, error) {
 			return nil, fmt.Errorf("invalid jq expression: %w", err)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported body-rewrite type %q", tok[1])
+		return nil, fmt.Errorf("unsupported body-rewrite type %q", phaseOp)
 	}
-	if rule.pattern, err = compileMatcher(tok[0]); err != nil {
-		return nil, fmt.Errorf("invalid regex %q: %w", tok[0], err)
+	if rule.pattern, err = compileMatcher(pat); err != nil {
+		return nil, fmt.Errorf("invalid regex %q: %w", pat, err)
 	}
 	return rule, nil
+}
+
+// parseJQExpr parses a Stash request-jq / response-jq expression. Stash allows
+// either shell-quoted ('...' / "...") or raw unquoted jq expressions
+// containing double quotes (e.g. type == "object").
+func parseJQExpr(raw string) (*gojq.Query, error) {
+	expr := strings.TrimSpace(raw)
+	if len(expr) >= 2 && expr[0] == '\'' && expr[len(expr)-1] == '\'' && !strings.ContainsRune(expr[1:len(expr)-1], '\'') {
+		expr = expr[1 : len(expr)-1]
+	}
+	// If wrapped in a single outer double-quoted shell token whose unquoted
+	// contents compile as a valid jq program (excluding bare string literals
+	// like "hello" whose unquoted form fails gojq.Compile), prefer the unquoted
+	// program.
+	if len(expr) >= 2 && expr[0] == '"' && expr[len(expr)-1] == '"' {
+		if toks, terr := tokenize(expr); terr == nil && len(toks) == 1 {
+			if q2, err2 := gojq.Parse(toks[0]); err2 == nil {
+				if _, cerr := gojq.Compile(q2); cerr == nil {
+					return q2, nil
+				}
+			}
+		}
+	}
+	return gojq.Parse(expr)
 }
 
 func splitPhaseOp(s string) (Phase, string, error) {
@@ -349,14 +377,207 @@ func NewMockRule(source, match string, statusCode int, headers map[string]string
 	}, nil
 }
 
+// HTTPRule is an HTTP-layer REJECT/REJECT-DROP rule compiled from Stash rules
+// using URL-REGEX and/or USER-AGENT (which mihomo cannot match at L4).
+type HTTPRule struct {
+	Raw        string
+	Source     string
+	URLRegex   []urlMatcher
+	UserAgents []*regexp.Regexp
+}
+
+// Match reports whether the rule matches the given HTTP request URL and User-Agent.
+func (r *HTTPRule) Match(rawURL, userAgent string) bool {
+	for _, m := range r.URLRegex {
+		if !m.match(rawURL) {
+			return false
+		}
+	}
+	if len(r.UserAgents) > 0 {
+		decodedUA := userAgent
+		if u, err := url.PathUnescape(userAgent); err == nil {
+			decodedUA = u
+		}
+		for _, re := range r.UserAgents {
+			if !re.MatchString(userAgent) && (decodedUA == userAgent || !re.MatchString(decodedUA)) {
+				return false
+			}
+		}
+	}
+	return len(r.URLRegex) > 0 || len(r.UserAgents) > 0
+}
+
+// ParseHTTPRule parses a Stash rule into an HTTP-layer reject rule when it uses
+// URL-REGEX and/or USER-AGENT targeting REJECT/REJECT-DROP. Returns ok=false
+// when the rule is not an HTTP-layer rule (e.g. DOMAIN / IP-CIDR).
+func ParseHTTPRule(raw, source string) (rule *HTTPRule, ok bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false, nil
+	}
+	typ, rest, found := strings.Cut(s, ",")
+	if !found {
+		return nil, false, nil
+	}
+	typ = strings.ToUpper(strings.TrimSpace(typ))
+	type cond struct {
+		typ     string
+		payload string
+	}
+	var conds []cond
+	var policy string
+	switch typ {
+	case "URL-REGEX", "USER-AGENT":
+		parts := strings.Split(rest, ",")
+		if len(parts) < 2 {
+			return nil, false, nil
+		}
+		// Policy is the first recognized action token after payload (regex itself may contain commas).
+		idx := -1
+		for i := len(parts) - 1; i >= 1; i-- {
+			p := strings.ToUpper(strings.TrimSpace(parts[i]))
+			if p == "REJECT" || p == "REJECT-DROP" {
+				idx = i
+				policy = p
+				break
+			}
+		}
+		if idx < 1 {
+			return nil, false, nil
+		}
+		conds = append(conds, cond{typ: typ, payload: strings.TrimSpace(strings.Join(parts[:idx], ","))})
+	case "AND":
+		rest = strings.TrimSpace(rest)
+		if !strings.HasPrefix(rest, "(") {
+			return nil, false, nil
+		}
+		depth, endIdx := 0, -1
+		for i, ch := range rest {
+			if ch == '(' {
+				depth++
+			} else if ch == ')' {
+				depth--
+				if depth == 0 {
+					endIdx = i
+					break
+				}
+			}
+		}
+		if endIdx < 0 {
+			return nil, false, nil
+		}
+		group := rest[1:endIdx]
+		tail := strings.TrimPrefix(strings.TrimSpace(rest[endIdx+1:]), ",")
+		tailFields := strings.Split(tail, ",")
+		if len(tailFields) == 0 {
+			return nil, false, nil
+		}
+		policy = strings.ToUpper(strings.TrimSpace(tailFields[0]))
+		if policy != "REJECT" && policy != "REJECT-DROP" {
+			return nil, false, nil
+		}
+		// Extract top-level "(TYPE,PAYLOAD)" children.
+		depth = 0
+		start := -1
+		for i, ch := range group {
+			if ch == '(' {
+				if depth == 0 {
+					start = i + 1
+				}
+				depth++
+			} else if ch == ')' {
+				depth--
+				if depth == 0 && start >= 0 {
+					sub := strings.TrimSpace(group[start:i])
+					ct, cp, hasComma := strings.Cut(sub, ",")
+					if !hasComma {
+						return nil, false, nil
+					}
+					ct = strings.ToUpper(strings.TrimSpace(ct))
+					if ct != "URL-REGEX" && ct != "USER-AGENT" {
+						return nil, false, nil
+					}
+					conds = append(conds, cond{typ: ct, payload: strings.TrimSpace(cp)})
+					start = -1
+				}
+			}
+		}
+		if len(conds) == 0 {
+			return nil, false, nil
+		}
+	default:
+		return nil, false, nil
+	}
+
+	hr := &HTTPRule{Raw: raw, Source: source}
+	for _, c := range conds {
+		switch c.typ {
+		case "URL-REGEX":
+			m, cerr := compileMatcher(c.payload)
+			if cerr != nil {
+				return nil, true, fmt.Errorf("invalid URL-REGEX %q: %w", c.payload, cerr)
+			}
+			hr.URLRegex = append(hr.URLRegex, m)
+		case "USER-AGENT":
+			re, cerr := compileUserAgentMatcher(c.payload)
+			if cerr != nil {
+				return nil, true, fmt.Errorf("invalid USER-AGENT %q: %w", c.payload, cerr)
+			}
+			hr.UserAgents = append(hr.UserAgents, re)
+		}
+	}
+	return hr, true, nil
+}
+
+// compileUserAgentMatcher compiles a Stash USER-AGENT glob pattern (e.g.
+// "Cainiao4iPhone*", "%E6%B7%98%E5%AE%9D.*"). Both glob "*" and regex-style
+// ".*" are treated as wildcard runs so overrides written in either convention
+// match accurately.
+func compileUserAgentMatcher(pattern string) (*regexp.Regexp, error) {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return nil, fmt.Errorf("empty USER-AGENT pattern")
+	}
+	var b strings.Builder
+	b.WriteString("(?i)^")
+	for i := 0; i < len(p); i++ {
+		if p[i] == '.' && i+1 < len(p) && p[i+1] == '*' {
+			b.WriteString(".*")
+			i++
+			continue
+		}
+		switch p[i] {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(string(p[i])))
+		}
+	}
+	b.WriteByte('$')
+	return regexp.Compile(b.String())
+}
+
 // Engine is a compiled, immutable set of rewrite rules.
 type Engine struct {
-	Hosts   *HostMatcher
-	URL     []*URLRule
-	Header  []*HeaderRule
-	Body    []*BodyRule
-	Mocks   []*MockRule
-	Scripts []*ScriptRule
+	Hosts     *HostMatcher
+	HTTPRules []*HTTPRule
+	URL       []*URLRule
+	Header    []*HeaderRule
+	Body      []*BodyRule
+	Mocks     []*MockRule
+	Scripts   []*ScriptRule
+}
+
+// MatchHTTPRule returns the first HTTP-layer REJECT rule matching url and userAgent.
+func (e *Engine) MatchHTTPRule(rawURL, userAgent string) *HTTPRule {
+	for _, r := range e.HTTPRules {
+		if r.Match(rawURL, userAgent) {
+			return r
+		}
+	}
+	return nil
 }
 
 // MatchMock returns the first http.mock rule matching url.

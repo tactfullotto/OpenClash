@@ -360,6 +360,11 @@ func (s *Server) serveIntercepted(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	eng := s.engine.Load()
+	if hr := eng.MatchHTTPRule(origURL, r.Header.Get("User-Agent")); hr != nil {
+		s.log.Info("http-rule", "action", "reject", "url", origURL, "ua", r.Header.Get("User-Agent"), "source", hr.Source)
+		writeReject(w, rewrite.ActionReject)
+		return
+	}
 	reqScripts := eng.MatchScripts(rewrite.PhaseRequest, origURL)
 	respScripts := eng.MatchScripts(rewrite.PhaseResponse, origURL)
 	s.log.Info("request", "method", r.Method, "url", origURL,

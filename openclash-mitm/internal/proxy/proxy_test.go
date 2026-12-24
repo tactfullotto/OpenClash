@@ -1232,3 +1232,64 @@ func TestMITMTLSSessionResumption(t *testing.T) {
 		t.Fatalf("second connection to MITM server did not resume TLS session")
 	}
 }
+
+func TestHTTPRuleAMDCSelectiveReject(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("upstream:" + r.Header.Get("User-Agent")))
+	}))
+	defer plain.Close()
+	dir := t.TempDir()
+	authority, _, _ := ca.LoadOrGenerate(filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key"))
+	o, err := stash.Parse("amdc", []byte(`
+name: AMDC
+rules:
+  - 'AND,((URL-REGEX,^http://.+/amdc/mobileDispatch),(USER-AGENT,Cainiao4iPhone*)),REJECT,no-track'
+http:
+  force-http-engine:
+    - 'amdc.m.taobao.com:80'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, warns := stash.Compile([]*stash.Override{o}, nil, nil)
+	if len(warns) != 0 || len(engine.HTTPRules) != 1 {
+		t.Fatalf("compile warns=%v httpRules=%d", warns, len(engine.HTTPRules))
+	}
+	var tunnels atomic.Int32
+	srv := New(Config{Upstream: fakeUpstream(t, plain.Listener.Addr().String(), &tunnels)}, authority, engine, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 5 * time.Second}
+
+	// Matching UA (Cainiao) on /amdc/mobileDispatch is rejected locally (404).
+	req1, _ := http.NewRequest(http.MethodGet, "http://amdc.m.taobao.com/amdc/mobileDispatch?a=1", nil)
+	req1.Header.Set("User-Agent", "Cainiao4iPhone/8.11.0 CFNetwork/1498")
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusNotFound {
+		t.Fatalf("matching UA status = %d, want 404", resp1.StatusCode)
+	}
+
+	// Non-matching UA passes through to the real upstream.
+	req2, _ := http.NewRequest(http.MethodGet, "http://amdc.m.taobao.com/amdc/mobileDispatch?a=1", nil)
+	req2.Header.Set("User-Agent", "OtherApp/1.0")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(b2) != "upstream:OtherApp/1.0" {
+		t.Fatalf("non-matching UA: status=%d body=%q", resp2.StatusCode, string(b2))
+	}
+}

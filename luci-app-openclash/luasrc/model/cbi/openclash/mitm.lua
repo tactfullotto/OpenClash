@@ -35,6 +35,7 @@ s.anonymous = true
 
 s:tab("settings", translate("General Settings"))
 s:tab("cert", translate("Root Certificate"))
+s:tab("weatherkit", translate("WeatherKit"))
 s:tab("import", translate("Import Override"))
 s:tab("custom", translate("Custom Override"))
 s:tab("log", translate("Logs"))
@@ -147,6 +148,183 @@ o.write = function()
 	SYS.call(MITM_SH .. " regen-ca >/dev/null 2>&1")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "mitm"))
 end
+
+---- Built-in iRingo WeatherKit
+o = s:taboption("weatherkit", Flag, "mitm_weatherkit_enable", font_green..bold_on..translate("Enable iRingo WeatherKit")..bold_off..font_off)
+o.description = translate("Built-in Apple Weather enhancement for iOS 18+, iPadOS 18+, macOS 15+, and watchOS 11+ (unlock all data sets, replace weather/alerts/AQI, add next-hour precipitation). Configure directly here without BoxJs; please disable duplicate WeatherKit entries in Override Subscriptions. First enable/disable requires Apply Settings; parameter changes take effect immediately via Commit Settings.")..
+	"<br/>"..translate("Official Guide")..": <a href='https://nsringo.github.io/guide/Weather/weather-kit.html' target='_blank'>https://nsringo.github.io/guide/Weather/weather-kit.html</a>"
+o.default = 0
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_channel", translate("WeatherKit Version"))
+o:value("v4", translate("v4.0.0-beta5 (Recommended, Supports API v2 + v3 / iOS 18-26+)"))
+o:value("v3", translate("v3.3.2 (Stable, API v2 Only)"))
+o.default = "v4"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Newer iOS versions request /api/v3/weather/, which requires v4.0.0-beta5")
+
+o = s:taboption("weatherkit", MultiValue, "mitm_wk_datasets", translate("WeatherKit DataSets"))
+o.widget = "checkbox"
+o.default = "airQuality currentWeather forecastDaily forecastHourly forecastNextHour weatherAlerts"
+o.rmempty = false
+o.remove = function(self, section)
+	self.map:set(section, self.option, "")
+end
+o:value("airQuality", translate("Air Quality").." (airQuality)")
+o:value("currentWeather", translate("Current Weather").." (currentWeather)")
+o:value("forecastDaily", translate("Daily Forecast").." (forecastDaily)")
+o:value("forecastHourly", translate("Hourly Forecast").." (forecastHourly)")
+o:value("forecastNextHour", translate("Next Hour Precipitation").." (forecastNextHour)")
+o:value("weatherAlerts", translate("Weather Alerts").." (weatherAlerts)")
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Select WeatherKit data sets to parse and enhance; unselected slots pass through Apple's original data")
+
+o = s:taboption("weatherkit", Value, "mitm_wk_weather_replace", translate("Weather Replace Scope (Regex)"))
+o.default = "CN"
+o.placeholder = "CN"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Country/region code regular expression for replacing weather data; defaults to CN (Mainland China)")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_weather_provider", translate("Weather Data Provider"))
+o:value("ColorfulClouds", translate("ColorfulClouds (Default)"))
+o:value("QWeather", translate("QWeather (Requires Host & Token)"))
+o:value("WeatherKit", translate("WeatherKit (Keep Apple Original)"))
+o.default = "ColorfulClouds"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Provider used to replace current weather, hourly forecast, and 10-day daily forecast")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_alerts_provider", translate("Weather Alerts Provider"))
+o:value("QWeatherWeb", translate("QWeather Web (Default, No Token Needed)"))
+o:value("QWeather", translate("QWeather API (Requires Host & Token)"))
+o:value("ColorfulClouds", translate("ColorfulClouds API (Requires Token)"))
+o:value("WeatherKit", translate("WeatherKit (Do Not Modify)"))
+o.default = "QWeatherWeb"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Provider used to enhance weather alerts")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_nexthour_provider", translate("Next Hour Precipitation Provider"))
+o:value("ColorfulClouds", translate("ColorfulClouds (Default)"))
+o:value("QWeather", translate("QWeather (Requires Host & Token)"))
+o:value("WeatherKit", translate("WeatherKit (Do Not Add)"))
+o.default = "ColorfulClouds"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Provider used to supply minute-by-minute next-hour precipitation")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_pollutants_provider", translate("Current Pollutants Provider"))
+o:value("ColorfulClouds", translate("ColorfulClouds (Default)"))
+o:value("QWeather", translate("QWeather (Requires Host & Token)"))
+o.default = "ColorfulClouds"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Provider used to fill missing air pollutant concentrations")
+
+o = s:taboption("weatherkit", MultiValue, "mitm_wk_aq_index_replace", translate("Air Quality Index Replace Targets"))
+o.widget = "checkbox"
+o.default = "HJ6332012"
+o.rmempty = false
+o.remove = function(self, section)
+	self.map:set(section, self.option, "")
+end
+o:value("HJ6332012", translate("China AQI").." (HJ6332012)")
+o:value("EPA_NowCast", translate("US AQI").." (EPA_NowCast)")
+o:value("EU.EAQI", translate("EU EAQI").." (EU.EAQI)")
+o:value("UBA", translate("Germany LQI").." (UBA)")
+o:value("CA.AQHI", translate("Canada AQHI").." (CA.AQHI)")
+o:value("SG.NEA", translate("Singapore PSI").." (SG.NEA)")
+o:value("DAQI", translate("UK DAQI").." (DAQI)")
+o:value("FR.ATMO", translate("France IQA").." (FR.ATMO)")
+o:value("KR.CAI", translate("Korea CAI").." (KR.CAI)")
+o:value("AT.AQI", translate("Austria AQI").." (AT.AQI)")
+o:value("BE.BelAQI", translate("Belgium BelAQI").." (BE.BelAQI)")
+o:value("IE.AQIH", translate("Ireland AQIH").." (IE.AQIH)")
+o:value("CZ.AQI", translate("Czech AQI").." (CZ.AQI)")
+o:value("NL.LKI", translate("Netherlands LKI").." (NL.LKI)")
+o:value("CH.KBI", translate("Switzerland KBI").." (CH.KBI)")
+o:value("ES.MITECO", translate("Spain ICA").." (ES.MITECO)")
+o:value("ICARS", translate("Mexico ICARS").." (ICARS)")
+o:value("NAQI", translate("India NAQI").." (NAQI)")
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Replace the air quality index for the selected regional AQI standards")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_aq_index_provider", translate("Air Quality Index Provider"))
+o:value("Calculate", translate("iRingo Built-in Algorithm (Default)"))
+o:value("ColorfulCloudsUS", translate("ColorfulClouds US AQI (2018-09)"))
+o:value("ColorfulCloudsCN", translate("ColorfulClouds CN AQI (2012-02)"))
+o:value("QWeather", translate("QWeather CN AQI (2012-02)"))
+o.default = "Calculate"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Source used to calculate or replace the air quality index")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_aq_algorithm", translate("Built-in AQI Algorithm"))
+o:value("EU_EAQI", translate("EU EAQI (ETC HE Report 2024/17, Default)"))
+o:value("WAQI_InstantCast_US", translate("US InstantCast (EPA-454/B-24-002)"))
+o:value("WAQI_InstantCast_CN", translate("CN InstantCast (HJ 633-2012)"))
+o:value("WAQI_InstantCast_CN_25_DRAFT", translate("CN InstantCast (HJ 633 2025 Draft)"))
+o:value("UBA", translate("Germany LQI (FB001846)"))
+o:value("CA_AQHI", translate("Canada AQHI"))
+o:value("HK_AQHI", translate("Hong Kong AQHI"))
+o:value("AQHI_Multi_CN", translate("AQHI-Multi (China)"))
+o:value("AQHI_Multi_CN_HK", translate("AQHI-Multi (China + Hong Kong)"))
+o:value("CN_DEATH_AQHI", translate("China Mortality Risk AQHI"))
+o:value("CN_DEATH_HK_AQHI", translate("China Mortality Risk + Hong Kong AQHI"))
+o:value("None", translate("None (Do Not Convert)"))
+o.default = "EU_EAQI"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Local AQI calculation algorithm used when Air Quality Index Provider is iRingo Built-in Algorithm")
+
+o = s:taboption("weatherkit", Flag, "mitm_wk_aq_force_primary", translate("Force Primary Pollutant"))
+o.default = 1
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Ignore China HJ 633-2012 AQI > 50 threshold and always display the highest-IAQI pollutant as primary")
+
+o = s:taboption("weatherkit", Flag, "mitm_wk_aq_allow_overrange", translate("Allow AQI Over 500"))
+o.default = 1
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Allow US and CN AQI values to exceed 500")
+
+o = s:taboption("weatherkit", Value, "mitm_wk_caiyun_token", translate("ColorfulClouds API Token"))
+o.placeholder = translate("Leave empty to use built-in default")
+o.rmempty = true
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Optional. Do not enter a free developer token if you need minute-by-minute precipitation")
+
+o = s:taboption("weatherkit", Value, "mitm_wk_qweather_host", translate("QWeather API Host"))
+o.default = "devapi.qweather.com"
+o.placeholder = "devapi.qweather.com"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("API hostname assigned by QWeather for your subscription")
+
+o = s:taboption("weatherkit", Value, "mitm_wk_qweather_token", translate("QWeather API Token"))
+o.placeholder = translate("Optional, required when using QWeather API")
+o.rmempty = true
+o:depends("mitm_weatherkit_enable", "1")
+
+o = s:taboption("weatherkit", Value, "mitm_wk_waqi_token", translate("WAQI API Token"))
+o.placeholder = translate("Optional, enables WAQI advanced API")
+o.rmempty = true
+o:depends("mitm_weatherkit_enable", "1")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_storage", translate("Config Priority"))
+o:value("Argument", translate("OpenClash Panel First (Fallback to BoxJs & Built-in)"))
+o:value("PersistentStore", translate("BoxJs First (Fallback to Panel & Built-in)"))
+o:value("database", translate("Script Built-in Defaults Only"))
+o.default = "Argument"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Choose whether parameters configured on this page or BoxJs take precedence")
+
+o = s:taboption("weatherkit", ListValue, "mitm_wk_log_level", translate("WeatherKit Script Log Level"))
+o:value("WARN", "WARN")
+o:value("OFF", "OFF")
+o:value("ERROR", "ERROR")
+o:value("INFO", "INFO")
+o:value("DEBUG", "DEBUG")
+o:value("ALL", "ALL")
+o.default = "WARN"
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Keep WARN for daily use; raise to INFO or DEBUG only when troubleshooting")
+
+o = s:taboption("weatherkit", Flag, "mitm_wk_block_apple_asn_quic", translate("Block All Apple ASN QUIC"))
+o.default = 0
+o:depends("mitm_weatherkit_enable", "1")
+o.description = translate("Not recommended. OpenClash MITM already fast-rejects UDP/443 for weatherkit.apple.com; enabling this adds global Apple ASN (714/6185) QUIC REJECT-DROP")
 
 ---- Import Override (file / subscription URL)
 o = s:taboption("import", DummyValue, "_mitm_import", translate("Import Override"))

@@ -85,8 +85,10 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 		interval = 24 * time.Hour
 	}
 
+	cacheKey := name + "\n" + p.URL + "\n" + resolvedPath
+
 	l.mu.Lock()
-	if c, ok := l.cache[name]; ok && time.Since(c.fetched) < interval && c.code != "" {
+	if c, ok := l.cache[cacheKey]; ok && time.Since(c.fetched) < interval && c.code != "" {
 		code := c.code
 		l.mu.Unlock()
 		return code, nil
@@ -97,7 +99,7 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 	if fi, err := os.Stat(cacheFile); err == nil && time.Since(fi.ModTime()) < interval {
 		b, err := os.ReadFile(cacheFile)
 		if err == nil && len(b) > 0 {
-			l.remember(name, string(b))
+			l.remember(cacheKey, string(b))
 			return string(b), nil
 		}
 	}
@@ -106,7 +108,7 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 		code, err := l.download(p)
 		if err != nil {
 			if b, rerr := os.ReadFile(cacheFile); rerr == nil && len(b) > 0 {
-				l.remember(name, string(b))
+				l.remember(cacheKey, string(b))
 				return string(b), nil
 			}
 			if strings.TrimSpace(p.Payload) != "" {
@@ -120,7 +122,7 @@ func (l *Loader) Load(name string, p Provider) (string, error) {
 			_ = os.MkdirAll(filepath.Dir(resolvedPath), 0o755)
 			_ = os.WriteFile(resolvedPath, []byte(code), 0o644)
 		}
-		l.remember(name, code)
+		l.remember(cacheKey, code)
 		return code, nil
 	}
 

@@ -3,7 +3,7 @@
 # 文档：https://stash.wiki
 #
 # 注意：
-#   1. http.script 暂不支持（JavaScript），会被忽略并在日志中提示
+#   1. 支持 http.script（JavaScript，兼容 Stash 的 $request/$response/$done/$persistentStore/$httpClient/$notification）
 #   2. rules 中的策略（如 Proxy）必须存在于当前配置文件中，否则该条规则会被跳过
 #   3. 设置了「解密设备」时，rules 只对这些设备生效
 

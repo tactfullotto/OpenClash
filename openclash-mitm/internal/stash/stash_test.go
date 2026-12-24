@@ -222,3 +222,42 @@ script-providers:
 		t.Errorf("expanded argument map = %#v", e.Scripts[1].Argument)
 	}
 }
+
+func TestGlobalArgumentsInBodyRewriteAndHTTPRules(t *testing.T) {
+	o, err := Parse("stash37", []byte(`
+name: Stash37
+arguments-version: 1
+arguments:
+  clean_ads:
+    type: switch
+    default: true
+  domain_policy:
+    type: select
+    default: REJECT-DROP
+rules:
+  - 'AND,((URL-REGEX,^http://.+/amdc/mobileDispatch),(USER-AGENT,Cainiao4iPhone*)),REJECT,no-track'
+  - 'DOMAIN,ad.example.com,${args.domain_policy},pre-matching'
+http:
+  mitm:
+    - 'api.example.com'
+  body-rewrite:
+    - '^https://api\.example\.com/feed response-jq if (${args.clean_ads} and type == "object") then .ads = [] else . end'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, warns := Compile([]*Override{o}, nil, nil)
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings: %v", warns)
+	}
+	if len(e.Body) != 1 || len(e.HTTPRules) != 1 {
+		t.Fatalf("compiled body=%d http-rules=%d, want 1, 1", len(e.Body), len(e.HTTPRules))
+	}
+	out, applied, errs := e.ApplyBody(rewrite.PhaseResponse, "https://api.example.com/feed", []byte(`{"ads":[1,2],"ok":true}`))
+	if len(errs) != 0 || len(applied) != 1 || string(out) != `{"ads":[],"ok":true}` {
+		t.Fatalf("body-rewrite out=%s applied=%v errs=%v", out, applied, errs)
+	}
+	if e.MatchHTTPRule("http://amdc.m.taobao.com/amdc/mobileDispatch", "Cainiao4iPhone/8.11") == nil {
+		t.Fatal("expected HTTP rule match")
+	}
+}

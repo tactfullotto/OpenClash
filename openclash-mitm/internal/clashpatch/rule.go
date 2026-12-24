@@ -203,6 +203,7 @@ func convert(e *ruleExpr) (*ruleExpr, error) {
 	if !mihomoRuleTypes[e.Type] {
 		return nil, fmt.Errorf("rule type %s is not supported by mihomo", e.Type)
 	}
+	e.Params = filterMihomoParams(e.Type, e.Params)
 	for i, c := range e.Children {
 		nc, err := convert(c)
 		if err != nil {
@@ -211,6 +212,39 @@ func convert(e *ruleExpr) (*ruleExpr, error) {
 		e.Children[i] = nc
 	}
 	return e, nil
+}
+
+// filterMihomoParams drops Stash/Surge-only trailing options (such as
+// pre-matching, no-track, extended-matching) that mihomo rejects, keeping
+// valid mihomo flags like no-resolve on IP/ASN/GEOIP rules.
+func filterMihomoParams(ruleType string, params []string) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(params))
+	for _, raw := range params {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		lp := strings.ToLower(p)
+		switch {
+		case lp == "pre-matching", lp == "no-track", lp == "extended-matching", lp == "force-remote-dns",
+			strings.HasPrefix(lp, "update-interval="), strings.HasPrefix(lp, "notification-text="):
+			continue
+		case lp == "no-resolve":
+			switch ruleType {
+			case "IP-CIDR", "IP-CIDR6", "IP-ASN", "GEOIP", "IP-SUFFIX", "RULE-SET":
+				out = append(out, "no-resolve")
+			}
+		default:
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ruleSets returns the RULE-SET names referenced by e.

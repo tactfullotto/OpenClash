@@ -83,6 +83,15 @@ func (o *Override) DisplayName() string {
 	return filepath.Base(o.Path)
 }
 
+// ExpandString replaces ${args.<key>} placeholders in s using the override's
+// declared argument defaults. Unknown keys are left intact.
+func (o *Override) ExpandString(s string) string {
+	if o == nil || len(o.Arguments) == 0 || !strings.Contains(s, "${args.") {
+		return s
+	}
+	return expandArgString(s, o.Arguments)
+}
+
 // Load parses a single override file.
 func Load(path string) (*Override, error) {
 	data, err := os.ReadFile(path)
@@ -167,8 +176,18 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 	}
 	for _, o := range overrides {
 		src := o.DisplayName()
+		for _, raw := range o.Rules {
+			expanded := o.ExpandString(raw)
+			if hr, ok, err := rewrite.ParseHTTPRule(expanded, src); ok {
+				if err != nil {
+					warns = append(warns, Warning{Source: src, Msg: "http-rule skipped: " + err.Error()})
+					continue
+				}
+				e.HTTPRules = append(e.HTTPRules, hr)
+			}
+		}
 		for _, line := range o.HTTP.URLRewrite {
-			r, err := rewrite.ParseURLRewrite(line, src)
+			r, err := rewrite.ParseURLRewrite(o.ExpandString(line), src)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: "url-rewrite skipped: " + err.Error()})
 				continue
@@ -176,7 +195,7 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 			e.URL = append(e.URL, r)
 		}
 		for _, line := range o.HTTP.HeaderRewrite {
-			r, err := rewrite.ParseHeaderRewrite(line, src)
+			r, err := rewrite.ParseHeaderRewrite(o.ExpandString(line), src)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: "header-rewrite skipped: " + err.Error()})
 				continue
@@ -184,7 +203,7 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 			e.Header = append(e.Header, r)
 		}
 		for _, line := range o.HTTP.BodyRewrite {
-			r, err := rewrite.ParseBodyRewrite(line, src)
+			r, err := rewrite.ParseBodyRewrite(o.ExpandString(line), src)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: "body-rewrite skipped: " + err.Error()})
 				continue
@@ -198,18 +217,25 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 			}
 			var body []byte
 			if m.Base64 != "" {
-				dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Base64))
+				dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(o.ExpandString(m.Base64)))
 				if err != nil {
 					warns = append(warns, Warning{Source: src, Msg: fmt.Sprintf("mock %q skipped: invalid base64: %v", m.Match, err)})
 					continue
 				}
 				body = dec
 			} else if m.Text != nil {
-				body = []byte(*m.Text)
+				body = []byte(o.ExpandString(*m.Text))
 			} else if m.Body != "" {
-				body = []byte(m.Body)
+				body = []byte(o.ExpandString(m.Body))
 			}
-			r, err := rewrite.NewMockRule(src, m.Match, status, m.Headers, body)
+			var headers map[string]string
+			if len(m.Headers) > 0 {
+				headers = make(map[string]string, len(m.Headers))
+				for k, v := range m.Headers {
+					headers[k] = o.ExpandString(v)
+				}
+			}
+			r, err := rewrite.NewMockRule(src, o.ExpandString(m.Match), status, headers, body)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: "mock skipped: " + err.Error()})
 				continue
@@ -223,7 +249,7 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 				continue
 			}
 			arg := expandArguments(sc.Argument, o.Arguments)
-			rule, err := rewrite.NewScriptRule(sc.Match, sc.Name, sc.Type, src, sc.RequireBody, sc.BinaryMode, sc.Timeout, sc.MaxSize, arg, code)
+			rule, err := rewrite.NewScriptRule(o.ExpandString(sc.Match), sc.Name, sc.Type, src, sc.RequireBody, sc.BinaryMode, sc.Timeout, sc.MaxSize, arg, code)
 			if err != nil {
 				warns = append(warns, Warning{Source: src, Msg: fmt.Sprintf("script %q skipped: %v", sc.Name, err)})
 				continue
@@ -236,23 +262,27 @@ func Compile(overrides []*Override, extraHosts []string, opts *CompileOptions) (
 
 var argPlaceholderRe = regexp.MustCompile(`\$\{args\.([A-Za-z0-9_.-]+)\}`)
 
+func expandArgString(s string, specs map[string]ArgumentSpec) string {
+	return argPlaceholderRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := argPlaceholderRe.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		spec, ok := specs[sub[1]]
+		if !ok {
+			return m
+		}
+		return formatArgDefault(spec.Default)
+	})
+}
+
 func expandArguments(val any, specs map[string]ArgumentSpec) any {
 	if val == nil || len(specs) == 0 {
 		return val
 	}
 	switch v := val.(type) {
 	case string:
-		return argPlaceholderRe.ReplaceAllStringFunc(v, func(m string) string {
-			sub := argPlaceholderRe.FindStringSubmatch(m)
-			if len(sub) < 2 {
-				return m
-			}
-			spec, ok := specs[sub[1]]
-			if !ok {
-				return m
-			}
-			return formatArgDefault(spec.Default)
-		})
+		return expandArgString(v, specs)
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, item := range v {
